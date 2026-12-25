@@ -1,0 +1,10 @@
+ui/node_modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+.zig-cache/
+sidecars/status/agy-desktop-backend
+sidecars/status/agy-desktop-backend.new
+sidecars/status/agy-notch
+sidecars/status/agy-notch.new
+bin/

@@ -1,0 +1,10 @@
+agy-desktop-status
+Copyright 2026 ChingLQasim
+
+This project is forked from and derived from `desktop-panel/` of `2fa0/agy-vitals`
+(https://github.com/2fa0/agy-vitals), originally licensed under the Apache License, Version 2.0.
+
+Notable modifications in this fork (based on upstream v0.6.1):
+- Detect Antigravity steps blocked waiting for manual user approval (`steps.status == 9`) in `native/telemetry.zig` and `native/session.zig` (`waiting_approval`).
+- Prioritize approval-waiting tasks, aggregate simultaneous approval peeks, and display dedicated waiting-approval indicators in macOS Notch (`macos-notch/Sources/StatusModel.swift`, `macos-notch/Sources/NotchView.swift`).
+- Adapted `build.sh`, `plugin.json`, and repository layout for standalone maintenance.

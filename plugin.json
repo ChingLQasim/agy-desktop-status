@@ -1,0 +1,14 @@
+{
+  "name": "agy-desktop-status",
+  "displayName": "AGY Desktop Status",
+  "description": "Read-only right-pane telemetry monitor for Antigravity Desktop: live streaming tok/s and context usage, weekly/5h quota reset times, speed trend, turn/session duration, and prompt cache hit rate.",
+  "version": "0.6.1",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/ChingLQasim/agy-desktop-status",
+  "homepage": "https://github.com/ChingLQasim/agy-desktop-status",
+  "suggestedPrompts": [
+    "Open the AGY Status side panel",
+    "Show my current session speed and context usage",
+    "Check my prompt cache hit rate and turn duration"
+  ]
+}
