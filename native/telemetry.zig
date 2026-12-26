@@ -362,8 +362,12 @@ const Gen = struct {
     duration: ?f64 = null,
     speed: ?f64 = null,
     model: []const u8 = "",
+    /// Protobuf `chat(1) -> chatStartMetadata(9) -> contextWindowMetadata(10)`:
+    /// field 4 is `maxContextTokens`, field 1 is `estimatedTokensUsed`.
+    max_context: ?i64 = null,
+    est_context: ?i64 = null,
 };
-fn generation(idx: i64, raw: []const u8) ?Gen {
+fn generation(idx: i64, raw: []const u8, parse_context_window: bool) ?Gen {
     const chat = c.bytes(raw, 1) orelse return null;
     if (chat.len == 0) return null;
     var out: Gen = .{ .idx = idx };
@@ -389,6 +393,18 @@ fn generation(idx: i64, raw: []const u8) ?Gen {
         if (ch < 32 or ch >= 127) valid = false;
     }
     if (valid) out.model = name;
+    if (parse_context_window) {
+        if (c.bytes(chat, 9)) |start_meta| {
+            if (c.bytes(start_meta, 10)) |cwm| {
+                if (c.number(cwm, 4)) |max_ctx| {
+                    if (max_ctx > 0) out.max_context = max_ctx;
+                }
+                if (c.number(cwm, 1)) |est_ctx| {
+                    if (est_ctx > 0) out.est_context = est_ctx;
+                }
+            }
+        }
+    }
     return out;
 }
 const Speed = struct { tokens: f64 = 0, seconds: f64 = 0, samples: i64 = 0 };
@@ -568,7 +584,7 @@ fn readDb(a: A, path: []const u8, summary_only: bool) !DbResult {
                 };
                 if (!has_row) break;
                 gen_rows += 1;
-                var rec = generation(q.integer(0) orelse continue, q.blob(1)) orelse continue;
+                var rec = generation(q.integer(0) orelse continue, q.blob(1), out.latest == null) orelse continue;
                 gen_parsed += 1;
                 if (out.count < 12) {
                     rec.model = try a.dupe(u8, rec.model);
@@ -1650,9 +1666,10 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
         }
     }
     const total: ?i64 = if (input != null or cached != null or written != null) (input orelse 0) +| (cached orelse 0) +| (written orelse 0) else null;
-    const context: ?i64 = if ((total orelse 0) > 0) total else null;
+    const context: ?i64 = if ((total orelse 0) > 0) total else if (db.latest) |r| r.est_context else null;
     const lower = try std.ascii.allocLowerString(a, model);
-    const capacity: ?i64 = if (contains(lower, "gemini") or contains(lower, "hydrogen") or contains(lower, "argon") or contains(lower, "flash")) 1048576 else if (contains(lower, "claude") or contains(lower, "sonnet") or contains(lower, "opus") or contains(lower, "haiku")) (if (contains(lower, "1m")) @as(i64, 1000000) else @as(i64, 200000)) else null;
+    const host_capacity: ?i64 = if (db.latest) |r| r.max_context else null;
+    const capacity: ?i64 = host_capacity orelse if (contains(lower, "gemini") or contains(lower, "hydrogen") or contains(lower, "argon") or contains(lower, "neon") or contains(lower, "carbon") or contains(lower, "helium") or contains(lower, "flash")) 1048576 else if (contains(lower, "claude") or contains(lower, "sonnet") or contains(lower, "opus") or contains(lower, "haiku")) (if (contains(lower, "1m")) @as(i64, 1000000) else @as(i64, 200000)) else null;
     const denom: f64 = @floatFromInt((input orelse 0) +| (cached orelse 0));
     const hit: ?f64 = if (input != null and cached != null and denom > 0 and ((written orelse 0) == 0 or cached.? > 0)) 100 * @as(f64, @floatFromInt(cached.?)) / denom else null;
     const target_model_key: []const u8 = if (model.len > 0) c.modelKey(model) else "";
@@ -1927,4 +1944,54 @@ test "capped transcript window rolls instead of rescanning on every append" {
     try std.testing.expectEqual(reloads_before, tr.reloads);
     try std.testing.expectEqual(@as(usize, 2), tr.chunk_hashes.items.len);
     try std.testing.expectEqual(tr.offset - 2 * chunk_size - tr.cur_chunk_len, tr.verified_from);
+}
+
+fn appendTestVarint(list: *std.ArrayList(u8), value: u64) !void {
+    var v = value;
+    while (v >= 0x80) {
+        try list.append(@as(u8, @intCast((v & 0x7f) | 0x80)));
+        v >>= 7;
+    }
+    try list.append(@as(u8, @intCast(v)));
+}
+
+fn appendTestVarintField(list: *std.ArrayList(u8), field_num: u64, value: u64) !void {
+    try appendTestVarint(list, field_num << 3);
+    try appendTestVarint(list, value);
+}
+
+fn appendTestBytesField(list: *std.ArrayList(u8), field_num: u64, payload: []const u8) !void {
+    try appendTestVarint(list, (field_num << 3) | 2);
+    try appendTestVarint(list, payload.len);
+    try list.appendSlice(payload);
+}
+
+test "generation decodes host contextWindowMetadata when requested" {
+    const a = std.testing.allocator;
+    var cwm = std.ArrayList(u8).init(a);
+    defer cwm.deinit();
+    try appendTestVarintField(&cwm, 1, 428026);
+    try appendTestVarintField(&cwm, 4, 512000);
+
+    var start_meta = std.ArrayList(u8).init(a);
+    defer start_meta.deinit();
+    try appendTestBytesField(&start_meta, 10, cwm.items);
+
+    var chat = std.ArrayList(u8).init(a);
+    defer chat.deinit();
+    try appendTestBytesField(&chat, 9, start_meta.items);
+    try appendTestBytesField(&chat, 19, "gemini-4-neon");
+
+    var raw = std.ArrayList(u8).init(a);
+    defer raw.deinit();
+    try appendTestBytesField(&raw, 1, chat.items);
+
+    const parsed = generation(1, raw.items, true).?;
+    try std.testing.expectEqual(@as(?i64, 512000), parsed.max_context);
+    try std.testing.expectEqual(@as(?i64, 428026), parsed.est_context);
+    try std.testing.expectEqualStrings("gemini-4-neon", parsed.model);
+
+    const skipped = generation(1, raw.items, false).?;
+    try std.testing.expectEqual(@as(?i64, null), skipped.max_context);
+    try std.testing.expectEqual(@as(?i64, null), skipped.est_context);
 }

@@ -1469,6 +1469,7 @@ final class NotchStore: ObservableObject {
                 var summaryTitle = (item["title"] as? String) ?? ""
                 var isSubagent = (item["isSubagent"] as? Bool) ?? false
                 var agentName = (item["agentName"] as? String) ?? ""
+                let itemUpdatedAt = (item["updatedAt"] as? String) ?? ""
 
                 var active = false
                 var state: NotchSnapshot.RunState = .idle
@@ -1510,6 +1511,21 @@ final class NotchStore: ObservableObject {
                             if agentName.isEmpty, let subAgent = subJson["agentName"] as? String {
                                 agentName = subAgent
                             }
+                            if !active && !itemUpdatedAt.isEmpty {
+                                storeIdleSummary(
+                                    cid: cid,
+                                    summary: CachedIdleSummary(
+                                        updatedAt: itemUpdatedAt,
+                                        tokPerSec: tok,
+                                        contextPct: ctx,
+                                        modelName: model,
+                                        workspaceName: ws,
+                                        title: summaryTitle,
+                                        isSubagent: isSubagent,
+                                        agentName: agentName
+                                    )
+                                )
+                            }
                         } else if let prev = previouslyActiveTasks[cid] {
                             // Transient backend query failure: preserve previous state and avoid false completion peek.
                             active = prev.isRunning
@@ -1543,6 +1559,62 @@ final class NotchStore: ObservableObject {
                         } else {
                             label = "状态未知"
                             code = "unknown"
+                        }
+                    }
+                } else if (allActiveTasks.count + inactiveRecent.count) < 4 {
+                    if let cached = lookupIdleSummary(cid: cid, updatedAt: itemUpdatedAt) {
+                        tok = cached.tokPerSec
+                        ctx = cached.contextPct
+                        if model.isEmpty { model = cached.modelName }
+                        if ws.isEmpty { ws = cached.workspaceName }
+                        if summaryTitle.isEmpty { summaryTitle = cached.title }
+                        if !isSubagent { isSubagent = cached.isSubagent }
+                        if agentName.isEmpty { agentName = cached.agentName }
+                    } else if probedCount < maxProbes {
+                        probedCount += 1
+                        if let subJson = queryBackend(client: client, backendPath: backendPath, dataDir: dataDir, conversationId: cid, includeShared: false) {
+                            let parsed = parseStateAndSpeed(from: subJson)
+                            tok = parsed.tokPerSec
+                            ctx = subJson["contextPct"] as? Double
+                            if let subPath = subJson["transcriptPath"] as? String, !subPath.isEmpty {
+                                transcriptPath = subPath
+                            }
+                            if ws.isEmpty, let subWs = subJson["workspaceName"] as? String {
+                                ws = subWs
+                            }
+                            if model.isEmpty, let subModel = subJson["modelName"] as? String {
+                                model = subModel
+                            }
+                            if summaryTitle.isEmpty, let subTitle = subJson["title"] as? String {
+                                summaryTitle = subTitle
+                            }
+                            if !isSubagent, let subFlag = subJson["isSubagent"] as? Bool {
+                                isSubagent = subFlag
+                            }
+                            if agentName.isEmpty, let subAgent = subJson["agentName"] as? String {
+                                agentName = subAgent
+                            }
+                            if parsed.isActive {
+                                active = true
+                                state = parsed.state
+                                label = parsed.label
+                                code = parsed.code
+                                isLiveSpeed = parsed.isLiveSpeed
+                            } else if !itemUpdatedAt.isEmpty {
+                                storeIdleSummary(
+                                    cid: cid,
+                                    summary: CachedIdleSummary(
+                                        updatedAt: itemUpdatedAt,
+                                        tokPerSec: tok,
+                                        contextPct: ctx,
+                                        modelName: model,
+                                        workspaceName: ws,
+                                        title: summaryTitle,
+                                        isSubagent: isSubagent,
+                                        agentName: agentName
+                                    )
+                                )
+                            }
                         }
                     }
                 }
@@ -1717,6 +1789,44 @@ final class NotchStore: ObservableObject {
             }
         }
         return parts.joined(separator: " · ")
+    }
+
+    private struct CachedIdleSummary {
+        let updatedAt: String
+        let tokPerSec: Double?
+        let contextPct: Double?
+        let modelName: String
+        let workspaceName: String
+        let title: String
+        let isSubagent: Bool
+        let agentName: String
+    }
+
+    nonisolated private static let idleSummaryCacheLock = NSLock()
+    nonisolated(unsafe) private static var idleSummaryCache: [String: CachedIdleSummary] = [:]
+
+    nonisolated private static func lookupIdleSummary(cid: String, updatedAt: String) -> CachedIdleSummary? {
+        guard !updatedAt.isEmpty else { return nil }
+        idleSummaryCacheLock.lock()
+        defer { idleSummaryCacheLock.unlock() }
+        guard let cached = idleSummaryCache[cid], cached.updatedAt == updatedAt else { return nil }
+        return cached
+    }
+
+    nonisolated private static func storeIdleSummary(cid: String, summary: CachedIdleSummary) {
+        guard !summary.updatedAt.isEmpty else { return }
+        idleSummaryCacheLock.lock()
+        defer { idleSummaryCacheLock.unlock() }
+        if idleSummaryCache[cid] == nil && idleSummaryCache.count >= 32 {
+            idleSummaryCache.removeAll(keepingCapacity: true)
+        }
+        idleSummaryCache[cid] = summary
+    }
+
+    nonisolated static func clearIdleSummaryCache() {
+        idleSummaryCacheLock.lock()
+        idleSummaryCache.removeAll(keepingCapacity: false)
+        idleSummaryCacheLock.unlock()
     }
 
     private struct CachedTranscriptTail {

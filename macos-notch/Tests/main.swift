@@ -491,5 +491,58 @@ MainActor.assumeIsolated {
     assert(peekStore.activePeek == nil)
     peekStore.shutdown()
 
+    // Historical idle session (>180s old) must be probed once for contextPct, cached by updatedAt, and invalidated when updatedAt changes.
+    NotchStore.clearIdleSummaryCache()
+    let histLog = tmp.appendingPathComponent("hist-requests.jsonl")
+    let histScript = tmp.appendingPathComponent("hist-backend")
+    let oldIso1 = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600))
+    let oldIso2 = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-1800))
+    let histUpdatedFile = tmp.appendingPathComponent("hist-updated.txt")
+    try! oldIso1.write(to: histUpdatedFile, atomically: true, encoding: .utf8)
+    let histCtxFile = tmp.appendingPathComponent("hist-ctx.txt")
+    try! "50.1".write(to: histCtxFile, atomically: true, encoding: .utf8)
+    try! """
+    #!/bin/sh
+    while IFS= read -r line; do
+      printf '%s\\n' "$line" >> '\(histLog.path)'
+      updated=$(cat '\(histUpdatedFile.path)')
+      ctx=$(cat '\(histCtxFile.path)')
+      case "$line" in
+        *'"conversationId":"hist-1"'*)
+          printf '{"found":true,"conversationId":"hist-1","contextPct":%s,"lastAvgSpeed":121.8,"modelName":"gemini-4-neon","workspaceName":"standard","title":"Old Chat","session":{"state":"idle","label":"就绪","code":"idle"}}\\n' "$ctx"
+          ;;
+        *)
+          printf '{"found":true,"conversationId":"primary-idle","contextPct":25.7,"modelName":"gemini-4-helium","workspaceName":"standard","title":"Primary","session":{"state":"idle","label":"就绪","code":"idle"},"recentConversations":[{"conversationId":"hist-1","lastEvent":"Stop","updatedAt":"%s","workspace":"standard","title":"Old Chat"}]}\\n' "$updated"
+          ;;
+      esac
+    done
+    """.write(to: histScript, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: histScript.path)
+    let histClient = BackendLinesClient(backendPath: histScript.path, dataDir: tmp.path)
+    let snap1 = NotchStore.fetchSnapshot(client: histClient, backendPath: histScript.path, previouslyActiveIds: [])!
+    assert(snap1.recentTasks.count == 2)
+    assert(snap1.recentTasks[1].id == "hist-1")
+    assert(snap1.recentTasks[1].contextPct == 50.1)
+    assert(snap1.recentTasks[1].tokPerSec == 121.8)
+    assert(!snap1.recentTasks[1].isLiveSpeed)
+    let reqsAfter1 = try! String(contentsOf: histLog, encoding: .utf8).split(separator: "\n")
+    assert(reqsAfter1.count == 2)
+
+    // Same updatedAt must hit cache (only 1 primary request).
+    let snap2 = NotchStore.fetchSnapshot(client: histClient, backendPath: histScript.path, previouslyActiveIds: [])!
+    assert(snap2.recentTasks[1].contextPct == 50.1)
+    let reqsAfter2 = try! String(contentsOf: histLog, encoding: .utf8).split(separator: "\n")
+    assert(reqsAfter2.count == 3)
+
+    // Changed updatedAt must invalidate cache and re-probe.
+    try! oldIso2.write(to: histUpdatedFile, atomically: true, encoding: .utf8)
+    try! "62.5".write(to: histCtxFile, atomically: true, encoding: .utf8)
+    let snap3 = NotchStore.fetchSnapshot(client: histClient, backendPath: histScript.path, previouslyActiveIds: [])!
+    assert(snap3.recentTasks[1].contextPct == 62.5)
+    let reqsAfter3 = try! String(contentsOf: histLog, encoding: .utf8).split(separator: "\n")
+    assert(reqsAfter3.count == 5)
+    histClient.close()
+    NotchStore.clearIdleSummaryCache()
+
     print("macOS notch regressions passed")
 }
