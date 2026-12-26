@@ -5,6 +5,11 @@ This project is forked from and derived from `desktop-panel/` of `2fa0/agy-vital
 (https://github.com/2fa0/agy-vitals), originally licensed under the Apache License, Version 2.0.
 
 Notable modifications in this fork (based on upstream v0.6.1):
-- Detect Antigravity steps blocked waiting for manual user approval (`steps.status == 9`) in `native/telemetry.zig` and `native/session.zig` (`waiting_approval`).
+- Detect Antigravity steps blocked waiting for manual user approval (`steps.status == 9`) in `native/telemetry.zig` and `native/session.zig` (`waiting_approval`), including parallel tool-call scenarios.
 - Prioritize approval-waiting tasks, aggregate simultaneous approval peeks, and display dedicated waiting-approval indicators in macOS Notch (`macos-notch/Sources/StatusModel.swift`, `macos-notch/Sources/NotchView.swift`).
-- Adapted `build.sh`, `plugin.json`, and repository layout for standalone maintenance.
+- Read `conversation_summaries.db` read-only with signature caching in `native/telemetry.zig` to surface official conversation titles, filter finished subagents, label active subagents, and probe background `runState` (`waiting_approval` / `running` / `idle`).
+- Fix `transcript.jsonl` tool call preview parsing in `macos-notch/Sources/StatusModel.swift` to support `"args"` (JSON-encoded string values) alongside legacy `"arguments"` and `toolSummary` fallbacks.
+- Distinguish live streaming tok/s from historical average speed in `macos-notch/Sources/StatusModel.swift` and `macos-notch/Sources/NotchView.swift`.
+- Expand macOS Notch click targets (Peek banner, primary task card, collapsed header) to activate Antigravity directly and pause Peek auto-dismiss while hovering (`macos-notch/Sources/NotchView.swift`, `macos-notch/Sources/NotchWindow.swift`).
+- Add a global waiting-approval alert pill, status-prefixed title options, and approval-aware polling in the right-pane panel (`ui/src/template.html`, `ui/src/app.ts`).
+- Adapted `build.sh`, `ui/build.mjs`, `plugin.json`, `README.md`, and repository layout for standalone maintenance.
