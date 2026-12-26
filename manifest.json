@@ -2,17 +2,17 @@
   "version": "0.6.1",
   "bundle": {
     "path": "dist/index.html",
-    "sha256": "f459d2a3c0c53ec3420e24e758f4271ebbc93856553308c627f7733637ba8d95",
-    "bytes": 71590
+    "sha256": "cb3cc9ff3e881a72847cc5defd3b5a080951a03b67664b58ebe947a547e84a1b",
+    "bytes": 73779
   },
   "sources": {
     "ui/src/app.ts": {
-      "sha256": "8fc0d1b8cc4e9969cdd2bde7e6c4c65210e8f49ac369558cdf42f0df7998077f",
-      "bytes": 73699
+      "sha256": "a751e6d885ff90d934ccd65ab2990c1ef63b59fab92f379f732a1130b87638ab",
+      "bytes": 76655
     },
     "ui/src/template.html": {
-      "sha256": "c174e3c921dfee3821cdce40d83ecbcbe200452e60c2d2689ac5576fcef09d71",
-      "bytes": 32405
+      "sha256": "928d15e30878aae1e59c9eba1bd428fd8daf1e979f6db6cf0ebc627567df6e99",
+      "bytes": 33235
     },
     "ui/src/preload.js": {
       "sha256": "2f686f40eb1107d2e6b0e42104e1b1ed368dedb8a2133a50965807d4e319c233",

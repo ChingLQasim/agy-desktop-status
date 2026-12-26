@@ -292,7 +292,11 @@ final class NotchPanelController {
 
             if !isInsideLocally {
                 isInsideLocally = true
+                if self.store.activePeek != nil {
+                    self.store.pausePeekAutoDismiss()
+                }
                 if !isThisScreenHovered && hoverEnterWorkItem == nil {
+                    let expandDelay: TimeInterval = self.store.activePeek != nil ? 0.65 : 0.18
                     let work = DispatchWorkItem { [weak self] in
                         guard let self else { return }
                         self.hoverEnterWorkItem = nil
@@ -301,7 +305,7 @@ final class NotchPanelController {
                         }
                     }
                     hoverEnterWorkItem = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + expandDelay, execute: work)
                 }
             }
         } else {
@@ -310,6 +314,9 @@ final class NotchPanelController {
 
             if isInsideLocally {
                 isInsideLocally = false
+                if !isThisScreenHovered && self.store.activePeek != nil {
+                    self.store.resumePeekAutoDismiss()
+                }
                 if isThisScreenHovered && hoverLeaveWorkItem == nil {
                     let work = DispatchWorkItem { [weak self] in
                         guard let self else { return }

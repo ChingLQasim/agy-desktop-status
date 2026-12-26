@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, mkdirSync, writeFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, writeFileSync, statSync } from 'node:fs';
 import { dirname, resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
@@ -40,8 +40,11 @@ function digest(relPath) {
 // dist/index.html is invisible at runtime (the binary keeps serving the old
 // HTML), so the hashes are recorded and checked by tests/test_assets.py.
 if (writeManifest) {
+  const versionPath = existsSync(resolve(panel, 'VERSION'))
+    ? resolve(panel, 'VERSION')
+    : resolve(panel, '..', 'VERSION');
   const manifest = {
-    version: readFileSync(resolve(panel, '..', 'VERSION'), 'utf8').trim(),
+    version: readFileSync(versionPath, 'utf8').trim(),
     bundle: { path: 'dist/index.html', ...digest('dist/index.html') },
     sources: Object.fromEntries(SOURCES.map((rel) => [rel, digest(rel)])),
   };

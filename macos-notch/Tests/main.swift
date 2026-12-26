@@ -411,5 +411,85 @@ MainActor.assumeIsolated {
     assert(approvalStore.activePeek?.statusText == "等待确认")
     approvalStore.shutdown()
 
+    // Tool call formatting: real transcript.jsonl "args" (JSON-encoded strings) and legacy "arguments".
+    assert(NotchStore.formatToolCall([
+        "name": "run_command",
+        "args": ["CommandLine": "\"git status\"", "toolSummary": "\"Check git status\""]
+    ]) == "$ git status")
+    assert(NotchStore.formatToolCall([
+        "name": "read_file",
+        "args": ["Path": "\"/tmp/example/telemetry.zig\""]
+    ]) == "read_file telemetry.zig")
+    assert(NotchStore.formatToolCall([
+        "name": "run_command",
+        "arguments": ["CommandLine": "ls -la"]
+    ]) == "$ ls -la")
+    assert(NotchStore.formatToolCall([
+        "name": "invoke_subagent",
+        "args": ["Role": "\"Codebase Researcher\"", "TypeName": "\"research\""]
+    ]) == "subagent · Codebase Researcher")
+    assert(NotchStore.formatToolCall([
+        "name": "custom_tool",
+        "args": ["toolSummary": "\"Sync remote state\""]
+    ]) == "custom_tool · Sync remote state")
+
+    // Live vs historical average speed distinction.
+    let liveParsed = NotchStore.parseStateAndSpeed(from: [
+        "live": ["active": true, "estTokPerSec": 88.5],
+        "session": ["state": "running", "label": "生成中", "code": "streaming"]
+    ])
+    assert(liveParsed.isLiveSpeed && liveParsed.tokPerSec == 88.5)
+    let idleParsed = NotchStore.parseStateAndSpeed(from: [
+        "live": ["active": false],
+        "lastAvgSpeed": 121.8,
+        "session": ["state": "idle", "label": "就绪", "code": "idle"]
+    ])
+    assert(!idleParsed.isLiveSpeed && idleParsed.tokPerSec == 121.8)
+    let waitParsed = NotchStore.parseStateAndSpeed(from: [
+        "live": ["active": false],
+        "lastAvgSpeed": 95.0,
+        "session": ["state": "waiting", "label": "等待确认", "code": "waiting_approval"]
+    ])
+    assert(!waitParsed.isLiveSpeed && waitParsed.tokPerSec == 95.0)
+
+    // Summary title preference and subagent labeling.
+    assert(NotchStore.resolveTaskTitle(
+        summaryTitle: "Official Title",
+        transcriptTitle: "Raw prompt text",
+        workspace: "standard",
+        isSubagent: false,
+        agentName: "",
+        fallback: "12345678"
+    ) == "Official Title")
+    assert(NotchStore.resolveTaskTitle(
+        summaryTitle: "",
+        transcriptTitle: "",
+        workspace: "standard",
+        isSubagent: true,
+        agentName: "research",
+        fallback: "82388d60"
+    ) == "[子代理:research] 82388d60")
+    assert(NotchStore.resolveTaskTitle(
+        summaryTitle: "Check logs",
+        transcriptTitle: "",
+        workspace: "standard",
+        isSubagent: true,
+        agentName: "",
+        fallback: "82388d60"
+    ) == "[子代理] Check logs")
+
+    // Peek auto-dismiss pause/resume sanity.
+    let peekStore = NotchStore(backendPath: "/nonexistent", dataDir: tmp.path, demoMode: true)
+    peekStore.triggerPeek(NotchPeekEvent(state: .waiting, title: "ws", statusText: "等待确认", iconName: "hand.raised.fill"))
+    assert(peekStore.activePeek != nil)
+    peekStore.pausePeekAutoDismiss()
+    peekStore.resumePeekAutoDismiss(delay: 0.05)
+    let peekDeadline = Date().addingTimeInterval(0.5)
+    while peekStore.activePeek != nil && Date() < peekDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    assert(peekStore.activePeek == nil)
+    peekStore.shutdown()
+
     print("macOS notch regressions passed")
 }

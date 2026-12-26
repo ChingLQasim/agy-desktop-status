@@ -141,6 +141,11 @@ struct NotchView: View {
         return snap.tokPerSec
     }
 
+    private var displayIsLiveSpeed: Bool {
+        if let task = currentTask { return task.isLiveSpeed }
+        return snap.isLiveSpeed
+    }
+
     private var displayContextPct: Double? {
         if let task = currentTask { return task.contextPct }
         return snap.contextPct
@@ -346,6 +351,12 @@ struct NotchView: View {
             .clipped()
         }
         .frame(height: barHeight)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if !isIdleHidden {
+                onActivateApp()
+            }
+        }
     }
 
     // MARK: - Floating / Non-Notch Header
@@ -414,6 +425,12 @@ struct NotchView: View {
                 .frame(height: barHeight)
             }
         }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if !isIdleHidden {
+                onActivateApp()
+            }
+        }
     }
 
     @ViewBuilder
@@ -433,7 +450,7 @@ struct NotchView: View {
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundColor(Color(nsColor: NotchSnapshot.RunState.waiting.color))
                 .lineLimit(1)
-        } else if let tok = displayTokPerSec {
+        } else if displayIsLiveSpeed, let tok = displayTokPerSec {
             Text("\(Int(tok.rounded())) t/s")
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundColor(.white.opacity(0.76))
@@ -469,14 +486,23 @@ struct NotchView: View {
 
             Spacer(minLength: 8)
 
-            Text(peek.statusText)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(Color(nsColor: peek.state.color))
-                .lineLimit(1)
+            HStack(spacing: 4) {
+                Text(peek.statusText)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color(nsColor: peek.state.color))
+                    .lineLimit(1)
+                Image(systemName: "arrow.up.forward")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(Color(nsColor: peek.state.color).opacity(0.8))
+            }
         }
         .padding(.horizontal, 14)
         .frame(height: 30)
         .background(Color.white.opacity(0.03))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onActivateApp()
+        }
     }
 
     // MARK: - 4. Expanded Drawer (3-Tier Control Center Card)
@@ -521,14 +547,24 @@ struct NotchView: View {
                     .clipShape(Capsule())
 
                     if !store.isConnectionStale, let tok = displayTokPerSec {
-                        let isSlow = tok < snap.lowSpeedThreshold
-                        Text(String(format: "%.1f t/s", tok))
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .foregroundColor(isSlow ? Color(red: 0.98, green: 0.80, blue: 0.22) : Color(red: 0.45, green: 0.90, blue: 0.60))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2.5)
-                            .background(Color.white.opacity(0.07))
-                            .clipShape(Capsule())
+                        if displayIsLiveSpeed {
+                            let isSlow = tok < snap.lowSpeedThreshold
+                            Text(String(format: "%.1f t/s", tok))
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundColor(isSlow ? Color(red: 0.98, green: 0.80, blue: 0.22) : Color(red: 0.45, green: 0.90, blue: 0.60))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(Color.white.opacity(0.07))
+                                .clipShape(Capsule())
+                        } else {
+                            Text(String(format: "均 %.1f t/s", tok))
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.62))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(Color.white.opacity(0.06))
+                                .clipShape(Capsule())
+                        }
                     }
 
                     Spacer(minLength: 4)
@@ -581,6 +617,10 @@ struct NotchView: View {
             .padding(10)
             .background(Color.white.opacity(0.045))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onActivateApp()
+            }
 
             // Tier 2: Task List (up to 4 recentTasks, matched by task.id)
             if snap.recentTasks.count > 1 {

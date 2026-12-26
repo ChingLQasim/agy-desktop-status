@@ -11,9 +11,12 @@ struct ActiveTaskItem: Identifiable, Equatable {
     var state: NotchSnapshot.RunState
     var stateLabel: String
     var tokPerSec: Double?
+    var isLiveSpeed: Bool = false
     var contextPct: Double?
     var isRunning: Bool = true
     var code: String = ""
+    var isSubagent: Bool = false
+    var agentName: String = ""
     var terminalEnvironment: [String: String] = [:]
     var clientKind: String? = nil
 }
@@ -97,6 +100,7 @@ struct NotchSnapshot: Equatable {
     var modelName: String = ""
     var workspaceName: String = ""
     var tokPerSec: Double? = nil
+    var isLiveSpeed: Bool = false
     var lowSpeedThreshold: Double = 50
     var contextPct: Double? = nil
     var activeCount: Int = 0
@@ -633,6 +637,7 @@ final class NotchStore: ObservableObject {
             state: .running,
             stateLabel: "生成中",
             tokPerSec: 68.4,
+            isLiveSpeed: true,
             contextPct: 42.0,
             isRunning: true
         )
@@ -645,6 +650,7 @@ final class NotchStore: ObservableObject {
             state: .waiting,
             stateLabel: "等待确认",
             tokPerSec: nil,
+            isLiveSpeed: false,
             contextPct: 61.0,
             isRunning: true
         )
@@ -657,6 +663,7 @@ final class NotchStore: ObservableObject {
             state: .idle,
             stateLabel: "已完成",
             tokPerSec: 74.2,
+            isLiveSpeed: false,
             contextPct: 28.0,
             isRunning: false
         )
@@ -671,6 +678,7 @@ final class NotchStore: ObservableObject {
             modelName: t1.modelName,
             workspaceName: t1.workspaceName,
             tokPerSec: 68.4,
+            isLiveSpeed: true,
             contextPct: 42.0,
             activeCount: 2,
             activeTasks: [t1, t2],
@@ -1056,6 +1064,25 @@ final class NotchStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
     }
 
+    func pausePeekAutoDismiss() {
+        peekDismissWorkItem?.cancel()
+        peekDismissWorkItem = nil
+    }
+
+    func resumePeekAutoDismiss(delay: TimeInterval = 2.0) {
+        guard let peek = activePeek, !isHovering else { return }
+        peekDismissWorkItem?.cancel()
+        let eventID = peek.id
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.activePeek?.id == eventID && !self.isHovering {
+                self.activePeek = nil
+            }
+        }
+        peekDismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private func dismissPeekImmediately() {
         peekDismissWorkItem?.cancel()
         peekDismissWorkItem = nil
@@ -1320,6 +1347,7 @@ final class NotchStore: ObservableObject {
         snap.stateLabel = primaryParsed.label
         snap.code = primaryParsed.code
         snap.tokPerSec = primaryParsed.tokPerSec
+        snap.isLiveSpeed = primaryParsed.isLiveSpeed
         snap.isActive = primaryParsed.isActive
 
         if let quota = json["quota"] as? [String: Any] {
@@ -1330,13 +1358,21 @@ final class NotchStore: ObservableObject {
         snap.remoteConfig = parseRemoteConfig(from: json)
 
         let primaryTranscript = parseTranscriptTail(path: json["transcriptPath"] as? String ?? "")
-        snap.title = !primaryTranscript.title.isEmpty
-            ? primaryTranscript.title
-            : (!snap.workspaceName.isEmpty ? snap.workspaceName : "Antigravity")
+        let primarySummaryTitle = (json["title"] as? String) ?? ""
+        let primaryIsSubagent = (json["isSubagent"] as? Bool) ?? false
+        let primaryAgentName = (json["agentName"] as? String) ?? ""
+        snap.title = resolveTaskTitle(
+            summaryTitle: primarySummaryTitle,
+            transcriptTitle: primaryTranscript.title,
+            workspace: snap.workspaceName,
+            isSubagent: primaryIsSubagent,
+            agentName: primaryAgentName,
+            fallback: "Antigravity"
+        )
 
         if !primaryTranscript.command.isEmpty {
             snap.commandText = primaryTranscript.command
-        } else if let tok = snap.tokPerSec, snap.isActive {
+        } else if let tok = snap.tokPerSec, snap.isLiveSpeed {
             snap.commandText = String(format: "%.0f t/s · %@", tok, snap.stateLabel)
         } else if snap.isActive {
             snap.commandText = snap.stateLabel
@@ -1360,9 +1396,12 @@ final class NotchStore: ObservableObject {
                 state: snap.state,
                 stateLabel: snap.stateLabel,
                 tokPerSec: snap.tokPerSec,
+                isLiveSpeed: snap.isLiveSpeed,
                 contextPct: snap.contextPct,
                 isRunning: snap.isActive,
                 code: snap.code,
+                isSubagent: primaryIsSubagent,
+                agentName: primaryAgentName,
                 terminalEnvironment: json["terminalEnv"] as? [String: String] ?? [:],
                 clientKind: (json["clientKind"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             )
@@ -1394,10 +1433,12 @@ final class NotchStore: ObservableObject {
                 let hookFlag = (item["isActive"] as? Bool) ?? false
                 let lastEvent = (item["lastEvent"] as? String) ?? ""
                 let eventActive = lastEvent == "PreInvocation" || lastEvent == "PostInvocation"
+                let runState = (item["runState"] as? String) ?? ""
+                let summaryActive = runState == "waiting_approval" || runState == "running"
                 let wasActive = previouslyActiveTasks[cid] != nil
                 let recentlyUpdated = isWithinSeconds(item["updatedAt"] as? String, seconds: 180)
-                let shouldProbe = hookFlag || eventActive || wasActive || recentlyUpdated
-                let priority = wasActive ? 3 : ((hookFlag || eventActive) ? 2 : (recentlyUpdated ? 1 : 0))
+                let shouldProbe = hookFlag || eventActive || summaryActive || wasActive || recentlyUpdated
+                let priority = wasActive ? 3 : ((hookFlag || eventActive || summaryActive) ? 2 : (recentlyUpdated ? 1 : 0))
                 candidates.append(Candidate(
                     index: idx,
                     item: item,
@@ -1425,11 +1466,15 @@ final class NotchStore: ObservableObject {
                 var ws = (item["workspace"] as? String) ?? ""
                 var model = (item["modelName"] as? String) ?? ""
                 var transcriptPath = (item["transcriptPath"] as? String) ?? ""
+                var summaryTitle = (item["title"] as? String) ?? ""
+                var isSubagent = (item["isSubagent"] as? Bool) ?? false
+                var agentName = (item["agentName"] as? String) ?? ""
 
                 var active = false
                 var state: NotchSnapshot.RunState = .idle
                 var label = "已完成"
                 var tok: Double? = nil
+                var isLiveSpeed = false
                 var ctx: Double? = nil
                 var code = ""
                 var preservedTitle: String? = nil
@@ -1444,6 +1489,7 @@ final class NotchStore: ObservableObject {
                             state = parsed.state
                             label = parsed.label
                             code = parsed.code
+                            isLiveSpeed = parsed.isLiveSpeed
                             if let subPath = subJson["transcriptPath"] as? String, !subPath.isEmpty {
                                 transcriptPath = subPath
                             }
@@ -1454,6 +1500,15 @@ final class NotchStore: ObservableObject {
                             }
                             if model.isEmpty, let subModel = subJson["modelName"] as? String {
                                 model = subModel
+                            }
+                            if summaryTitle.isEmpty, let subTitle = subJson["title"] as? String {
+                                summaryTitle = subTitle
+                            }
+                            if !isSubagent, let subFlag = subJson["isSubagent"] as? Bool {
+                                isSubagent = subFlag
+                            }
+                            if agentName.isEmpty, let subAgent = subJson["agentName"] as? String {
+                                agentName = subAgent
                             }
                         } else if let prev = previouslyActiveTasks[cid] {
                             // Transient backend query failure: preserve previous state and avoid false completion peek.
@@ -1502,7 +1557,15 @@ final class NotchStore: ObservableObject {
                 if !active && (allActiveTasks.count + inactiveRecent.count) >= 4 { continue }
 
                 let tInfo = parseTranscriptTail(path: transcriptPath)
-                let title = !tInfo.title.isEmpty ? tInfo.title : (preservedTitle ?? (!ws.isEmpty ? ws : String(cid.prefix(8))))
+                let fallbackTitle = preservedTitle ?? String(cid.prefix(8))
+                let title = resolveTaskTitle(
+                    summaryTitle: summaryTitle,
+                    transcriptTitle: tInfo.title,
+                    workspace: ws,
+                    isSubagent: isSubagent,
+                    agentName: agentName,
+                    fallback: fallbackTitle
+                )
                 let cmd = !tInfo.command.isEmpty ? tInfo.command : (preservedCmd ?? label)
                 let taskItem = ActiveTaskItem(
                     id: cid,
@@ -1513,9 +1576,12 @@ final class NotchStore: ObservableObject {
                     state: state,
                     stateLabel: label,
                     tokPerSec: tok,
+                    isLiveSpeed: isLiveSpeed,
                     contextPct: ctx,
                     isRunning: active,
                     code: code,
+                    isSubagent: isSubagent,
+                    agentName: agentName,
                     terminalEnvironment: item["terminalEnv"] as? [String: String] ?? previouslyActiveTasks[cid]?.terminalEnvironment ?? [:],
                     clientKind: (item["clientKind"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? previouslyActiveTasks[cid]?.clientKind
                 )
@@ -1558,16 +1624,9 @@ final class NotchStore: ObservableObject {
         return snap
     }
 
-    nonisolated static func parseStateAndSpeed(from json: [String: Any]) -> (state: NotchSnapshot.RunState, label: String, tokPerSec: Double?, isActive: Bool, code: String) {
+    nonisolated static func parseStateAndSpeed(from json: [String: Any]) -> (state: NotchSnapshot.RunState, label: String, tokPerSec: Double?, isActive: Bool, code: String, isLiveSpeed: Bool) {
         let live = json["live"] as? [String: Any]
         let liveActive = (live?["active"] as? Bool) ?? false
-        var tokPerSec: Double? = nil
-        if let est = live?["estTokPerSec"] as? Double {
-            tokPerSec = est
-        } else if !liveActive, let avg = json["lastAvgSpeed"] as? Double {
-            tokPerSec = avg
-        }
-
         let session = json["session"] as? [String: Any]
         let stateStr = (session?["state"] as? String) ?? "idle"
         let label = (session?["label"] as? String) ?? "就绪"
@@ -1582,8 +1641,40 @@ final class NotchStore: ObservableObject {
         default:
             state = session == nil && liveActive ? .running : .idle
         }
+        var tokPerSec: Double? = nil
+        var isLiveSpeed = false
+        if liveActive, let est = live?["estTokPerSec"] as? Double {
+            tokPerSec = est
+            isLiveSpeed = state == .running
+        } else if !liveActive, let avg = json["lastAvgSpeed"] as? Double {
+            tokPerSec = avg
+            isLiveSpeed = false
+        }
         let isActive = state == .running || state == .waiting
-        return (state, label, tokPerSec, isActive, session?["code"] as? String ?? "")
+        return (state, label, tokPerSec, isActive, session?["code"] as? String ?? "", isLiveSpeed)
+    }
+
+    nonisolated static func resolveTaskTitle(
+        summaryTitle: String,
+        transcriptTitle: String,
+        workspace: String,
+        isSubagent: Bool,
+        agentName: String,
+        fallback: String
+    ) -> String {
+        let sum = summaryTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tr = transcriptTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ws = workspace.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ag = agentName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isSubagent {
+            let base = !sum.isEmpty ? sum : (!tr.isEmpty ? tr : fallback)
+            let tag = ag.isEmpty ? "[子代理]" : "[子代理:\(ag)]"
+            return "\(tag) \(base)"
+        }
+        if !sum.isEmpty { return sum }
+        if !tr.isEmpty { return tr }
+        if !ws.isEmpty { return ws }
+        return fallback
     }
 
     nonisolated static func resolveCliTerminalTarget(env: [String: String]) -> (bundleId: String?, appName: String?) {
@@ -1697,9 +1788,9 @@ final class NotchStore: ObservableObject {
             let headTitle = title
 
             var command = ""
-            let tailOffset: UInt64 = fileSize > 32768 ? fileSize - 32768 : 0
+            let tailOffset: UInt64 = fileSize > 65536 ? fileSize - 65536 : 0
             try? handle.seek(toOffset: tailOffset)
-            let tailData = handle.readData(ofLength: 32768)
+            let tailData = handle.readData(ofLength: 65536)
             let tailText = String(decoding: tailData, as: UTF8.self)
             let lines = tailText.split(separator: "\n")
             for line in lines.reversed() {
@@ -1750,19 +1841,48 @@ final class NotchStore: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    nonisolated private static func formatToolCall(_ call: [String: Any]) -> String {
+    nonisolated static func unwrapArgString(_ raw: Any?) -> String? {
+        guard let str = raw as? String else { return nil }
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.count >= 2 && trimmed.first == "\"" && trimmed.last == "\"" {
+            if let decoded = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8), options: [.fragmentsAllowed]) as? String {
+                let clean = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                return clean.isEmpty ? nil : clean
+            }
+        }
+        return trimmed
+    }
+
+    nonisolated static func formatToolCall(_ call: [String: Any]) -> String {
         let name = (call["name"] as? String) ?? ""
-        let args = call["arguments"] as? [String: Any]
-        if name == "run_command", let cmd = args?["CommandLine"] as? String {
-            let singleLine = cmd.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            return "$ \(singleLine)"
+        let args = (call["args"] as? [String: Any]) ?? (call["arguments"] as? [String: Any])
+        if name == "run_command" {
+            if let cmd = unwrapArgString(args?["CommandLine"]) {
+                let singleLine = cmd
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return "$ \(singleLine)"
+            }
+            if let summary = unwrapArgString(args?["toolSummary"]) {
+                return "$ \(summary)"
+            }
         }
-        if let path = args?["Path"] as? String {
+        if let path = unwrapArgString(args?["Path"]) ?? unwrapArgString(args?["path"]) {
             let base = URL(fileURLWithPath: path).lastPathComponent
-            return "\(name) \(base)"
+            if !base.isEmpty {
+                return "\(name) \(base)"
+            }
         }
-        if let query = args?["query"] as? String {
+        if let query = unwrapArgString(args?["query"]) {
             return "🔍 \(query)"
+        }
+        if name == "invoke_subagent",
+           let role = unwrapArgString(args?["Role"]) ?? unwrapArgString(args?["TypeName"]) {
+            return "subagent · \(role)"
+        }
+        if let summary = unwrapArgString(args?["toolSummary"]) {
+            return "\(name) · \(summary)"
         }
         return name
     }

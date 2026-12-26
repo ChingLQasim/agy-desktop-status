@@ -12,6 +12,10 @@ interface GenHistoryItem {
 interface RecentConversation {
   conversationId: string;
   shortId: string;
+  title?: string;
+  isSubagent?: boolean;
+  agentName?: string;
+  runState?: 'waiting_approval' | 'running' | 'idle';
   modelName: string;
   workspace: string;
   updatedAt: string;
@@ -137,6 +141,9 @@ interface StatusSnapshot {
   found: boolean;
   conversationId: string;
   shortId?: string;
+  title?: string;
+  isSubagent?: boolean;
+  agentName?: string;
   isActiveSession?: boolean;
   hookConnected?: boolean;
   modelName?: string;
@@ -203,6 +210,7 @@ const LIVE_POLL_MS = 1000;
 const REQUEST_TIMEOUT_MS = 8000;
 
 const sessionSelect = document.getElementById('session-select') as HTMLSelectElement;
+const approvalAlertBtn = document.getElementById('approval-alert') as HTMLButtonElement | null;
 const refreshSelect = document.getElementById('refresh-select') as HTMLSelectElement;
 const liveDot = document.getElementById('live-dot') as HTMLSpanElement;
 const metaStrip = document.getElementById('meta-strip') as HTMLDivElement;
@@ -511,14 +519,55 @@ function renderQuota(quota: QuotaSnapshot | null | undefined): void {
     .join('');
 }
 
+function truncateText(raw: string, maxLen: number): string {
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, Math.max(1, maxLen - 1))}…`;
+}
+
+function conversationDisplayName(item: RecentConversation): string {
+  const base = item.title?.trim() ? truncateText(item.title, 28) : item.shortId;
+  return item.isSubagent ? `${base} [子代理]` : base;
+}
+
+let pendingApprovalTargets: string[] = [];
+let pendingApprovalCursor = 0;
+
+function renderApprovalAlert(snap: StatusSnapshot): void {
+  if (!approvalAlertBtn) return;
+  const recent = snap.recentConversations || [];
+  const otherWaiting = recent.filter(
+    (item) => item.runState === 'waiting_approval' && item.conversationId !== snap.conversationId,
+  );
+  pendingApprovalTargets = otherWaiting.map((item) => item.conversationId);
+  if (otherWaiting.length === 0) {
+    approvalAlertBtn.hidden = true;
+    approvalAlertBtn.innerHTML = '';
+    approvalAlertBtn.removeAttribute('title');
+    pendingApprovalCursor = 0;
+    return;
+  }
+  const names = otherWaiting.map((item) => conversationDisplayName(item)).join('\n');
+  approvalAlertBtn.hidden = false;
+  approvalAlertBtn.innerHTML = `<i class="approval-alert-dot"></i><span>⚠ ${otherWaiting.length} 待确认</span>`;
+  approvalAlertBtn.title = `以下后台会话正在等待你批准（点击跳转）：\n${names}`;
+}
+
 function syncSessionSelect(recent: RecentConversation[] = []): void {
   const previous = selectedConversation;
   const options: string[] = ['<option value="auto">自动跟随当前活跃会话</option>'];
   let previousFound = false;
   for (const item of recent) {
-    const labelParts = [item.shortId];
+    const prefix =
+      item.runState === 'waiting_approval'
+        ? '⚠ 待确认 · '
+        : item.runState === 'running'
+          ? '● 运行中 · '
+          : '';
+    const name = conversationDisplayName(item);
+    const labelParts = [`${prefix}${name}`];
     if (item.workspace) labelParts.push(item.workspace);
-    if (item.modelName) labelParts.push(item.modelName);
+    else if (item.modelName) labelParts.push(item.modelName);
     if (item.isActive) labelParts.push('活跃');
     const label = labelParts.join(' · ');
     if (item.conversationId === previous) {
@@ -885,6 +934,7 @@ function renderSessionStats(snap: StatusSnapshot): void {
 
 function renderSnapshot(snap: StatusSnapshot): void {
   syncSessionSelect(snap.recentConversations);
+  renderApprovalAlert(snap);
   currentContextPoints = snap.contextHistory || [];
   renderSessionStats(snap);
   const paneConv = getPaneConversationId();
@@ -1555,6 +1605,12 @@ function nextPollDelay(): number {
   if (!lastSnapshot) {
     return base;
   }
+  const hasWaitingApproval =
+    lastSnapshot.session?.state === 'waiting' ||
+    Boolean(lastSnapshot.recentConversations?.some((c) => c.runState === 'waiting_approval'));
+  if (hasWaitingApproval) {
+    return base;
+  }
   if (msSinceLastActivity() / 1000 < IDLE_AFTER_SEC) {
     return base;
   }
@@ -1586,6 +1642,26 @@ sessionSelect.addEventListener('change', () => {
     : '';
   activeHistoryIdx = null;
   if (next !== previous) {
+    beginConversationSwitch();
+  }
+  void refreshSnapshot(true);
+});
+
+approvalAlertBtn?.addEventListener('click', () => {
+  if (pendingApprovalTargets.length === 0) return;
+  const target = pendingApprovalTargets[pendingApprovalCursor % pendingApprovalTargets.length];
+  pendingApprovalCursor = (pendingApprovalCursor + 1) % pendingApprovalTargets.length;
+  const previous = selectedConversation;
+  selectedConversation = target;
+  const opt = Array.from(sessionSelect.options).find((o) => o.value === target);
+  if (opt) {
+    sessionSelect.value = target;
+    selectedConversationLabel = opt.textContent?.replace('（不在最近列表）', '') || '';
+  } else {
+    selectedConversationLabel = conversationShortId(target);
+  }
+  activeHistoryIdx = null;
+  if (target !== previous) {
     beginConversationSwitch();
   }
   void refreshSnapshot(true);

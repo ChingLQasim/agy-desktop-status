@@ -773,6 +773,25 @@ const TranscriptCacheSlot = struct {
 // One primary conversation plus the notch's eight additional probes.
 const cached_conversations = 9;
 
+const Recent = struct { id: [36]u8, at: i128 };
+const SummaryMeta = struct {
+    title: []const u8 = "",
+    status: []const u8 = "",
+    agent_name: []const u8 = "",
+    parent_id: []const u8 = "",
+    nesting_depth: i64 = 0,
+    not_fully_idle: bool = false,
+    fn isSubagent(self: SummaryMeta) bool {
+        return self.parent_id.len > 0 or self.nesting_depth > 0;
+    }
+    fn isSummaryActive(self: SummaryMeta) bool {
+        return c.eq(self.status, "CASCADE_RUN_STATUS_RUNNING") or self.not_fully_idle;
+    }
+};
+const max_recent_cache = 40;
+const max_recent_output = 15;
+const max_bg_probes = 8;
+
 pub const Runtime = struct {
     // Brief queries omit transcript statistics and bound database history reads.
     summary_only: bool = false,
@@ -785,7 +804,7 @@ pub const Runtime = struct {
     db_clock: u64 = 0,
     // Cached top candidate conversations from directory scan, refreshed on dir
     // mtime change or low-frequency fallback interval.
-    recent_cache: [24]Recent = undefined,
+    recent_cache: [max_recent_cache]Recent = undefined,
     recent_cache_count: usize = 0,
     recent_dir_sig: c.Sig = .{},
     recent_scan_at: f64 = 0,
@@ -794,6 +813,12 @@ pub const Runtime = struct {
     settings: settings_mod.Settings = .{},
     settings_sig: c.Sig = .{},
     settings_loaded: bool = false,
+    summary_arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.c_allocator),
+    summary_map: std.StringArrayHashMap(SummaryMeta) = std.StringArrayHashMap(SummaryMeta).init(std.heap.c_allocator),
+    summary_path: []const u8 = "",
+    summary_db_sig: c.Sig = .{},
+    summary_wal_sig: c.Sig = .{},
+    summary_loaded: bool = false,
     pub fn deinit(self: *Runtime) void {
         for (&self.transcripts) |*slot| {
             slot.transcript.deinit();
@@ -801,6 +826,56 @@ pub const Runtime = struct {
         for (&self.db_cache) |*slot| {
             slot.arena.deinit();
         }
+        self.summary_map.deinit();
+        self.summary_arena.deinit();
+    }
+    pub fn summariesFor(self: *Runtime, root: []const u8, peer_root: ?[]const u8, a: A) *const std.StringArrayHashMap(SummaryMeta) {
+        const primary = c.join(a, &.{ root, "conversation_summaries.db" }) catch return &self.summary_map;
+        const path = blk: {
+            if (c.sig(primary).exists) break :blk primary;
+            if (peer_root) |pr| {
+                const peer = c.join(a, &.{ pr, "conversation_summaries.db" }) catch break :blk primary;
+                if (c.sig(peer).exists) break :blk peer;
+            }
+            break :blk primary;
+        };
+        const db_sig = c.sig(path);
+        const wal_path = c.fmt(a, "{s}-wal", .{path}) catch "";
+        const wal_sig = if (wal_path.len > 0) c.sig(wal_path) else c.Sig{};
+        if (self.summary_loaded and c.eq(self.summary_path, path) and std.meta.eql(db_sig, self.summary_db_sig) and std.meta.eql(wal_sig, self.summary_wal_sig)) {
+            return &self.summary_map;
+        }
+        self.summary_map.clearRetainingCapacity();
+        _ = self.summary_arena.reset(.free_all);
+        self.summary_loaded = true;
+        self.summary_db_sig = db_sig;
+        self.summary_wal_sig = wal_sig;
+        self.summary_path = self.summary_arena.allocator().dupe(u8, path) catch "";
+        if (!db_sig.exists) return &self.summary_map;
+        const opened = openReadOnlyDb(a, path) catch return &self.summary_map;
+        const db = opened.db orelse return &self.summary_map;
+        defer _ = sqlite3_close(db);
+        const sql = "SELECT conversation_id, title, status, agent_name, parent_conversation_id, nesting_depth, not_fully_idle FROM conversation_summaries";
+        const q = Query.init(a, db, sql) catch return &self.summary_map;
+        defer q.deinit();
+        const sa = self.summary_arena.allocator();
+        while (true) {
+            const has_row = q.next() catch break;
+            if (!has_row) break;
+            const cid = std.mem.trim(u8, q.blob(0), " \t\r\n");
+            if (!c.validId(cid)) continue;
+            const key = sa.dupe(u8, cid) catch break;
+            const sm: SummaryMeta = .{
+                .title = sa.dupe(u8, std.mem.trim(u8, q.blob(1), " \t\r\n")) catch "",
+                .status = sa.dupe(u8, std.mem.trim(u8, q.blob(2), " \t\r\n")) catch "",
+                .agent_name = sa.dupe(u8, std.mem.trim(u8, q.blob(3), " \t\r\n")) catch "",
+                .parent_id = sa.dupe(u8, std.mem.trim(u8, q.blob(4), " \t\r\n")) catch "",
+                .nesting_depth = q.integer(5) orelse 0,
+                .not_fully_idle = (q.integer(6) orelse 0) != 0,
+            };
+            self.summary_map.put(key, sm) catch break;
+        }
+        return &self.summary_map;
     }
     fn transcriptFor(self: *Runtime, path: []const u8) *Transcript {
         self.transcript_clock +%= 1;
@@ -995,7 +1070,51 @@ fn span(end: ?f64, start: ?f64) ?f64 {
     if (end == null or start == null) return null;
     return @max(0, end.? - start.?);
 }
-const Recent = struct { id: [36]u8, at: i128 };
+fn probeRunState(a: A, dbpath: []const u8, db_mtime_sec: ?f64, meta: V, summary: ?SummaryMeta, now: f64, open_db: bool) []const u8 {
+    const sum_running = if (summary) |sm| c.eq(sm.status, "CASCADE_RUN_STATUS_RUNNING") else false;
+    const sum_active = if (summary) |sm| sm.isSummaryActive() else false;
+    if (!open_db) {
+        return if (sum_active) "running" else "idle";
+    }
+    const last_event = c.str(c.get(meta, "lastEvent"));
+    const stop_at = c.timestamp(c.str(c.get(meta, "updatedAt")));
+    if (c.eq(last_event, "Stop") and stop_at != null and !sum_running and (db_mtime_sec == null or db_mtime_sec.? <= stop_at.? + 3.0)) {
+        return "idle";
+    }
+    const event_active = c.eq(last_event, "PreInvocation") or c.eq(last_event, "PostInvocation");
+    const recently_modified = db_mtime_sec != null and (now - db_mtime_sec.?) <= 180.0;
+    if (!sum_active and !event_active and !recently_modified) {
+        return "idle";
+    }
+    if (!c.sig(dbpath).exists) {
+        return if (sum_running) "running" else "idle";
+    }
+    const opened = openReadOnlyDb(a, dbpath) catch return if (sum_running) "running" else "idle";
+    const db = opened.db orelse return if (sum_running) "running" else "idle";
+    defer _ = sqlite3_close(db);
+    const q = Query.init(a, db, "SELECT status FROM steps ORDER BY idx DESC LIMIT 8") catch
+        (Query.init(a, db, "SELECT status FROM steps ORDER BY rowid DESC LIMIT 8") catch return if (sum_running) "running" else "idle");
+    defer q.deinit();
+    var saw_running = false;
+    while (true) {
+        const has_row = q.next() catch break;
+        if (!has_row) break;
+        const st = q.integer(0) orelse 0;
+        if (st == 9) return "waiting_approval";
+        if (st == 1 or st == 2 or st == 8) saw_running = true;
+    }
+    if (saw_running or sum_running) return "running";
+    return "idle";
+}
+fn conversationDbPath(a: A, root: []const u8, peer_root: ?[]const u8, id: []const u8) ![]const u8 {
+    const primary_db = try c.join(a, &.{ root, "conversations", try c.fmt(a, "{s}.db", .{id}) });
+    if (c.sig(primary_db).exists) return primary_db;
+    if (peer_root) |pr| {
+        const peer_db = try c.join(a, &.{ pr, "conversations", try c.fmt(a, "{s}.db", .{id}) });
+        if (c.sig(peer_db).exists) return peer_db;
+    }
+    return primary_db;
+}
 fn peerRoot(a: A, root: []const u8) !?[]const u8 {
     const base = std.fs.path.basename(root);
     const parent = std.fs.path.dirname(root) orelse return null;
@@ -1132,7 +1251,7 @@ fn recent(a: A, runtime: *Runtime, root: []const u8, peer_root: ?[]const u8, hoo
     const need_full_scan = !runtime.recent_cache_valid or !std.meta.eql(dir_sig, runtime.recent_dir_sig) or (now - runtime.recent_scan_at) >= 10.0 or now < runtime.recent_scan_at;
 
     if (need_full_scan) {
-        var scanned: [25]Recent = undefined;
+        var scanned: [max_recent_cache + 1]Recent = undefined;
         var scanned_count: usize = 0;
         if (std.fs.cwd().openDir(dirpath, .{ .iterate = true })) |d| {
             var dir = d;
@@ -1144,13 +1263,13 @@ fn recent(a: A, runtime: *Runtime, root: []const u8, peer_root: ?[]const u8, hoo
                 var wal_name: [128]u8 = undefined;
                 const wal = dir.statFile(try std.fmt.bufPrint(&wal_name, "{s}-wal", .{entry.name})) catch null;
                 const at = @max(st.mtime, if (wal) |w| w.mtime else 0);
-                if (scanned_count == 24 and at <= scanned[scanned_count - 1].at) continue;
+                if (scanned_count == max_recent_cache and at <= scanned[scanned_count - 1].at) continue;
                 var item: Recent = .{ .id = undefined, .at = at };
                 @memcpy(&item.id, entry.name[0..36]);
                 scanned[scanned_count] = item;
                 scanned_count += 1;
                 sortRecent(scanned[0..scanned_count]);
-                scanned_count = @min(scanned_count, 24);
+                scanned_count = @min(scanned_count, max_recent_cache);
             }
         } else |_| {}
         @memcpy(runtime.recent_cache[0..scanned_count], scanned[0..scanned_count]);
@@ -1171,7 +1290,7 @@ fn recent(a: A, runtime: *Runtime, root: []const u8, peer_root: ?[]const u8, hoo
             }
             runtime.recent_cache_count = kept;
             sortRecent(runtime.recent_cache[0..kept]);
-            // Also refresh mtime for any active/hook-tracked sessions that might not be in the top-24 cache yet.
+            // Also refresh mtime for any active/hook-tracked sessions that might not be in the top-40 cache yet.
             const sessions_obj_refresh = c.get(hooks, "sessions");
             if (sessions_obj_refresh == .object) {
                 for (sessions_obj_refresh.object.keys()) |sid| {
@@ -1185,14 +1304,14 @@ fn recent(a: A, runtime: *Runtime, root: []const u8, peer_root: ?[]const u8, hoo
                     }
                     if (in_cache) continue;
                     if (statDbAt(dir, sid)) |at| {
-                        if (runtime.recent_cache_count < 24) {
+                        if (runtime.recent_cache_count < max_recent_cache) {
                             var item: Recent = .{ .id = undefined, .at = at };
                             @memcpy(&item.id, sid[0..36]);
                             runtime.recent_cache[runtime.recent_cache_count] = item;
                             runtime.recent_cache_count += 1;
-                        } else if (at > runtime.recent_cache[23].at) {
-                            @memcpy(&runtime.recent_cache[23].id, sid[0..36]);
-                            runtime.recent_cache[23].at = at;
+                        } else if (at > runtime.recent_cache[max_recent_cache - 1].at) {
+                            @memcpy(&runtime.recent_cache[max_recent_cache - 1].id, sid[0..36]);
+                            runtime.recent_cache[max_recent_cache - 1].at = at;
                         }
                         sortRecent(runtime.recent_cache[0..runtime.recent_cache_count]);
                     }
@@ -1202,8 +1321,9 @@ fn recent(a: A, runtime: *Runtime, root: []const u8, peer_root: ?[]const u8, hoo
         } else |_| {}
     }
 
-    var items: [16]Recent = undefined;
-    var count: usize = @min(runtime.recent_cache_count, 15);
+    const summaries = runtime.summariesFor(root, peer_root, a);
+    var items: [max_recent_cache + 1]Recent = undefined;
+    var count: usize = @min(runtime.recent_cache_count, max_recent_cache);
     @memcpy(items[0..count], runtime.recent_cache[0..count]);
     const sessions_obj = c.get(hooks, "sessions");
     if (sessions_obj == .object) {
@@ -1220,13 +1340,13 @@ fn recent(a: A, runtime: *Runtime, root: []const u8, peer_root: ?[]const u8, hoo
             const ts = c.timestamp(c.str(c.get(val, "updatedAt"))) orelse continue;
             if (ts < 0 or ts > 253402300799) continue;
             const at: i128 = @intFromFloat(ts * 1e9);
-            if (count == 15 and at <= items[count - 1].at) continue;
+            if (count == max_recent_cache and at <= items[count - 1].at) continue;
             var item: Recent = .{ .id = undefined, .at = at };
             @memcpy(&item.id, sid[0..36]);
             items[count] = item;
             count += 1;
             sortRecent(items[0..count]);
-            count = @min(count, 15);
+            count = @min(count, max_recent_cache);
         }
     }
     const active = c.str(c.get(hooks, "activeConversationId"));
@@ -1235,24 +1355,49 @@ fn recent(a: A, runtime: *Runtime, root: []const u8, peer_root: ?[]const u8, hoo
         if (c.eq(&item.id, active)) found = true;
     }
     if (!found and c.validId(active)) {
-        std.mem.copyBackwards(Recent, items[1..@min(count + 1, 15)], items[0..@min(count, 14)]);
+        std.mem.copyBackwards(Recent, items[1..@min(count + 1, max_recent_cache)], items[0..@min(count, max_recent_cache - 1)]);
         @memcpy(&items[0].id, active);
         items[0].at = 0;
-        count = @min(count + 1, 15);
+        count = @min(count + 1, max_recent_cache);
     }
     var out = c.arr(a);
+    var probed_count: usize = 0;
     for (items[0..count]) |item| {
+        if (out.array.items.len >= max_recent_output) break;
         const id = try a.dupe(u8, &item.id);
         const meta = c.get(c.get(hooks, "sessions"), id);
+        const sum = summaries.get(id);
+        const is_subagent = if (sum) |sm| sm.isSubagent() else false;
+        const last_event = c.str(c.get(meta, "lastEvent"));
+        const is_active = c.eq(id, active);
+        const sum_active = if (sum) |sm| sm.isSummaryActive() else false;
+        const event_active = c.eq(last_event, "PreInvocation") or c.eq(last_event, "PostInvocation");
+        const db_mtime_sec: ?f64 = if (item.at > 0) @as(f64, @floatFromInt(item.at)) / 1e9 else null;
+        const recently_modified = db_mtime_sec != null and (now - db_mtime_sec.?) <= 180.0;
+        const should_open = !runtime.summary_only and probed_count < max_bg_probes and (sum_active or event_active or recently_modified);
+        if (should_open) probed_count += 1;
+        const dbpath = if (should_open) try conversationDbPath(a, root, peer_root, id) else "";
+        const run_state = probeRunState(a, dbpath, db_mtime_sec, meta, sum, now, should_open);
+        if (is_subagent and !is_active) {
+            if (runtime.summary_only) {
+                if (!sum_active and !event_active) continue;
+            } else {
+                if (c.eq(run_state, "idle")) continue;
+            }
+        }
         var row = c.object(a);
         try c.put(a, &row, "conversationId", c.s(id));
         try c.put(a, &row, "shortId", c.s(id[0..8]));
+        try c.put(a, &row, "title", c.s(if (sum) |sm| sm.title else ""));
+        try c.put(a, &row, "isSubagent", c.b(is_subagent));
+        try c.put(a, &row, "agentName", c.s(if (sum) |sm| sm.agent_name else ""));
+        try c.put(a, &row, "runState", c.s(run_state));
         try c.put(a, &row, "modelName", c.s(c.str(c.get(meta, "modelName"))));
         try c.put(a, &row, "workspace", c.s(std.fs.path.basename(c.str(c.get(meta, "cwd")))));
         try c.put(a, &row, "updatedAt", if (item.at == 0) c.get(hooks, "updatedAt") else try timeValue(a, @as(f64, @floatFromInt(item.at)) / 1e9));
-        try c.put(a, &row, "isActive", c.b(c.eq(id, active)));
+        try c.put(a, &row, "isActive", c.b(is_active));
         try c.put(a, &row, "transcriptPath", c.s(try transcriptPath(a, root, peer_root, meta, id)));
-        try c.put(a, &row, "lastEvent", c.s(c.str(c.get(meta, "lastEvent"))));
+        try c.put(a, &row, "lastEvent", c.s(last_event));
         try c.put(a, &row, "terminalEnv", c.get(meta, "terminalEnv"));
         try c.put(a, &row, "clientKind", c.s(sessionClientKind(meta, "")));
         try c.add(&out, row);
@@ -1429,17 +1574,13 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
         return out;
     }
     const meta = c.get(c.get(hooks, "sessions"), id);
+    const sum = runtime.summariesFor(cfg.root, peer_root, a).get(id);
+    try c.put(a, &out, "title", c.s(if (sum) |sm| sm.title else ""));
+    try c.put(a, &out, "isSubagent", c.b(if (sum) |sm| sm.isSubagent() else false));
+    try c.put(a, &out, "agentName", c.s(if (sum) |sm| sm.agent_name else ""));
     try c.put(a, &out, "terminalEnv", c.get(meta, "terminalEnv"));
     try c.put(a, &out, "clientKind", c.s(sessionClientKind(meta, c.str(c.get(hooks, "clientKind")))));
-    const dbpath = blk: {
-        const primary_db = try c.join(a, &.{ cfg.root, "conversations", try c.fmt(a, "{s}.db", .{id}) });
-        if (c.sig(primary_db).exists) break :blk primary_db;
-        if (peer_root) |pr| {
-            const peer_db = try c.join(a, &.{ pr, "conversations", try c.fmt(a, "{s}.db", .{id}) });
-            if (c.sig(peer_db).exists) break :blk peer_db;
-        }
-        break :blk primary_db;
-    };
+    const dbpath = try conversationDbPath(a, cfg.root, peer_root, id);
     const db = try runtime.database(id, dbpath, a);
     const transcript_path = try transcriptPath(a, cfg.root, peer_root, meta, id);
     try c.put(a, &out, "transcriptPath", c.s(transcript_path));

@@ -120,6 +120,35 @@
       gap: 6px;
       flex: 0 0 auto;
     }
+    .approval-alert {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--agy-warn-border);
+      background: var(--agy-warn-bg);
+      color: var(--agy-warn-fg);
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1.3;
+      white-space: nowrap;
+      flex: 0 0 auto;
+    }
+    .approval-alert:hover {
+      filter: brightness(0.96);
+      background: var(--agy-warn-bg);
+    }
+    .approval-alert[hidden] {
+      display: none;
+    }
+    .approval-alert-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--agy-warn-fg);
+      animation: agy-pulse 1.4s ease-in-out infinite;
+    }
     .meta-strip {
       display: flex;
       align-items: center;
@@ -867,6 +896,7 @@
         </select>
       </div>
       <div class="controls">
+        <button id="approval-alert" type="button" class="approval-alert" hidden></button>
         <select id="refresh-select" class="refresh-select active" aria-label="自动刷新间隔" title="自动刷新间隔">
           <option value="3" selected>3s</option>
           <option value="5">5s</option>
