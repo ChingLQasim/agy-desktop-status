@@ -59,6 +59,9 @@ pub const Input = struct {
     model: []const u8 = "",
     prev_model: []const u8 = "",
     termination: []const u8 = "",
+    stop_error: []const u8 = "",
+    newest_step_type: ?i64 = null,
+    newest_step_status: ?i64 = null,
     /// Whether "there is no active step" is a trustworthy observation. A locked
     /// or unreadable database must not be read as "the model has not started".
     evidence_trusted: bool = true,
@@ -112,21 +115,50 @@ pub fn isNormalTermination(raw: []const u8) bool {
     return false;
 }
 
+/// Hook-driven Stop termination reasons (e.g. `/compact` reporting
+/// `TERMINAL_CUSTOM_HOOK`) that are benign when neither the Stop payload nor
+/// the newest step indicates an error.
+pub fn isBenignHookTermination(raw: []const u8) bool {
+    const text = std.mem.trim(u8, raw, " \t\r\n");
+    if (text.len == 0 or text.len > 64) return false;
+    var buf: [64]u8 = undefined;
+    for (text, 0..) |ch, i| buf[i] = std.ascii.toLower(ch);
+    const lower = buf[0..text.len];
+    const benign = [_][]const u8{
+        "terminal_custom_hook",
+        "terminal_step_type",
+        "injected_response",
+    };
+    for (benign) |item| {
+        if (c.eq(lower, item)) return true;
+    }
+    return false;
+}
+
 pub fn evaluate(input: Input, limits: Limits) Outcome {
     // Allow tiny negative clock skew / sub-millisecond write races without
     // treating corrupted far-future timestamps as "just happened".
     const age = if (input.hook_age_sec) |value| (if (std.math.isFinite(value) and value >= -5) @max(0, value) else null) else null;
+    if (input.live and input.live_status == 9) {
+        return .{ .state = .waiting, .code = .waiting_approval, .wait_sec = age };
+    }
     const recent_stop = input.stop_current and c.eq(input.hook_event, "Stop") and age != null and age.? <= limits.stop_ttl_sec;
     if (recent_stop) {
+        if (input.termination.len > 0 and isUserCancel(input.termination)) {
+            return .{ .state = .idle, .code = .user_cancelled, .wait_sec = age };
+        }
+        if (std.mem.trim(u8, input.stop_error, " \t\r\n").len > 0) {
+            return .{ .state = .failed, .code = .terminated_error, .wait_sec = age };
+        }
         if (input.termination.len > 0) {
-            if (isUserCancel(input.termination)) return .{ .state = .idle, .code = .user_cancelled, .wait_sec = age };
             if (isNormalTermination(input.termination)) return .{ .state = .idle, .code = .idle };
+            const latest_step_errored = (input.newest_step_type == 17) or (input.newest_step_status == 4) or (input.newest_step_status == 7);
+            if (!latest_step_errored and isBenignHookTermination(input.termination)) {
+                return .{ .state = .idle, .code = .idle };
+            }
             return .{ .state = .failed, .code = .terminated_error, .wait_sec = age };
         }
         return .{ .state = .idle, .code = .idle };
-    }
-    if (input.live and input.live_status == 9) {
-        return .{ .state = .waiting, .code = .waiting_approval, .wait_sec = age };
     }
     const streaming_live = input.live and (input.live_chars orelse 0) > 0;
     if (streaming_live) {
@@ -248,7 +280,9 @@ fn explain(a: A, input: Input, out: Outcome) ![]const u8 {
             truncate(input.prev_model, 60),
         }),
         .stalled => try c.fmt(a, "流式输出已 {s} 没有新增内容，可能是网络卡顿、服务端排队或本步即将结束。", .{wait}),
-        .terminated_error => if (input.termination.len > 0)
+        .terminated_error => if (std.mem.trim(u8, input.stop_error, " \t\r\n").len > 0)
+            try c.fmt(a, "本轮异常结束（{s}），不计入执行中。", .{truncate(input.stop_error, 80)})
+        else if (input.termination.len > 0)
             try c.fmt(a, "本轮异常结束（{s}），不计入执行中。", .{truncate(input.termination, 80)})
         else
             "本轮异常结束，不计入执行中。",
@@ -276,8 +310,101 @@ pub fn toValue(a: A, input: Input, out: Outcome, show_evidence: bool) !V {
         try c.put(a, &evidence, "model", c.s(input.model));
         try c.put(a, &evidence, "prevModel", c.s(input.prev_model));
         try c.put(a, &evidence, "termination", c.s(truncate(input.termination, 80)));
+        try c.put(a, &evidence, "stopError", c.s(truncate(input.stop_error, 80)));
         try c.put(a, &evidence, "evidenceTrusted", c.b(input.evidence_trusted));
         try c.put(a, &value, "evidence", evidence);
     }
     return value;
+}
+
+test "benign hook termination without error is idle" {
+    const out = evaluate(.{
+        .now = 100,
+        .hook_event = "Stop",
+        .hook_age_sec = 2,
+        .hook_connected = true,
+        .termination = "TERMINAL_CUSTOM_HOOK",
+        .newest_step_type = 23,
+        .newest_step_status = 3,
+    }, .{});
+    try std.testing.expectEqual(State.idle, out.state);
+    try std.testing.expectEqual(Code.idle, out.code);
+}
+
+test "benign hook termination with stop_error or error step fails" {
+    const with_err = evaluate(.{
+        .now = 100,
+        .hook_event = "Stop",
+        .hook_age_sec = 2,
+        .hook_connected = true,
+        .termination = "TERMINAL_CUSTOM_HOOK",
+        .stop_error = "blocked by policy",
+        .newest_step_type = 23,
+        .newest_step_status = 3,
+    }, .{});
+    try std.testing.expectEqual(State.failed, with_err.state);
+    try std.testing.expectEqual(Code.terminated_error, with_err.code);
+
+    const with_err_step = evaluate(.{
+        .now = 100,
+        .hook_event = "Stop",
+        .hook_age_sec = 2,
+        .hook_connected = true,
+        .termination = "TERMINAL_CUSTOM_HOOK",
+        .newest_step_type = 17,
+        .newest_step_status = 3,
+    }, .{});
+    try std.testing.expectEqual(State.failed, with_err_step.state);
+    try std.testing.expectEqual(Code.terminated_error, with_err_step.code);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const detail = try explain(arena.allocator(), .{
+        .now = 100,
+        .hook_event = "Stop",
+        .hook_age_sec = 2,
+        .termination = "TERMINAL_CUSTOM_HOOK",
+        .stop_error = "blocked by policy",
+    }, with_err);
+    try std.testing.expect(std.mem.indexOf(u8, detail, "blocked by policy") != null);
+}
+
+test "error and max_invocations still fail, user_canceled stays idle even with stop_error" {
+    for ([_][]const u8{ "ERROR", "MAX_INVOCATIONS" }) |term| {
+        const out = evaluate(.{
+            .now = 100,
+            .hook_event = "Stop",
+            .hook_age_sec = 5,
+            .hook_connected = true,
+            .termination = term,
+        }, .{});
+        try std.testing.expectEqual(State.failed, out.state);
+        try std.testing.expectEqual(Code.terminated_error, out.code);
+    }
+
+    const cancelled = evaluate(.{
+        .now = 100,
+        .hook_event = "Stop",
+        .hook_age_sec = 5,
+        .hook_connected = true,
+        .termination = "USER_CANCELED",
+        .stop_error = "context canceled",
+    }, .{});
+    try std.testing.expectEqual(State.idle, cancelled.state);
+    try std.testing.expectEqual(Code.user_cancelled, cancelled.code);
+}
+
+test "waiting_approval overrides recent_stop" {
+    const out = evaluate(.{
+        .now = 100,
+        .hook_event = "Stop",
+        .hook_age_sec = 3,
+        .hook_connected = true,
+        .stop_current = true,
+        .live = true,
+        .live_status = 9,
+        .termination = "NO_TOOL_CALL",
+    }, .{});
+    try std.testing.expectEqual(State.waiting, out.state);
+    try std.testing.expectEqual(Code.waiting_approval, out.code);
 }

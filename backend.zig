@@ -100,6 +100,16 @@ fn updateHook(a: A, cfg: telemetry.Config, item: V) !void {
     else
         c.s("");
     try c.put(a, &next, "terminationReason", termination);
+    const stop_error = if (event.len == 0)
+        (blk: {
+            const old_err = c.get(prev, "stopError");
+            break :blk if (old_err == .string) old_err else c.s("");
+        })
+    else if (c.eq(event, "Stop"))
+        c.s(c.str(c.get(item, "error")))
+    else
+        c.s("");
+    try c.put(a, &next, "stopError", stop_error);
     inline for (.{ "invocationNum", "executionNum" }) |key| {
         const value = if (item == .object and item.object.contains(key)) c.get(item, key) else c.get(prev, key);
         try c.put(a, &next, key, value);

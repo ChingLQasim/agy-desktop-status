@@ -957,7 +957,8 @@ final class NotchStore: ObservableObject {
                 stateLabel: next.stateLabel,
                 tokPerSec: next.tokPerSec,
                 contextPct: next.contextPct,
-                isRunning: next.isActive
+                isRunning: next.isActive,
+                code: next.code
             )
             candidates.insert(primary, at: 0)
         }

@@ -431,6 +431,8 @@ const DbResult = struct {
     live_type: ?i64 = null,
     /// Newest row in `steps`, whether active or finished.
     newest_idx: ?i64 = null,
+    newest_type: ?i64 = null,
+    newest_status: ?i64 = null,
     /// The active row is older than a finished step; only keep it live while
     /// its streamed text still grows (see the residue guard in snapshot()).
     live_behind: bool = false,
@@ -687,23 +689,58 @@ fn readDb(a: A, path: []const u8, summary_only: bool) !DbResult {
                 };
                 if (!has_row) break;
                 const row_idx = q.integer(0);
-                if (out.newest_idx == null) out.newest_idx = row_idx;
                 const status = q.integer(1) orelse 0;
+                const row_type = q.integer(3);
+                if (out.newest_idx == null) {
+                    out.newest_idx = row_idx;
+                    out.newest_status = status;
+                    out.newest_type = row_type;
+                }
                 if (status != 1 and status != 2 and status != 8 and status != 9) continue;
-                // A finished step can sit above a step that is still streaming;
-                // report the active row instead of hiding it behind the newest.
-                // A leftover active row from an old round is filtered out later
-                // by the growth check in snapshot().
-                out.live = true;
-                out.live_idx = row_idx;
-                out.status = status;
-                out.live_type = q.integer(3);
-                out.chars = c.chars(q.blob(2));
-                out.live_behind = out.newest_idx != null and row_idx != null and out.newest_idx.? > row_idx.?;
-                break;
+                // A finished or parallel running step can sit above a step
+                // blocked on approval (status == 9); keep scanning for 9 and
+                // let it win immediately.
+                if (status == 9) {
+                    out.live = true;
+                    out.live_idx = row_idx;
+                    out.status = 9;
+                    out.live_type = row_type;
+                    out.chars = null;
+                    out.live_behind = out.newest_idx != null and row_idx != null and out.newest_idx.? > row_idx.?;
+                    break;
+                }
+                if (!out.live) {
+                    out.live = true;
+                    out.live_idx = row_idx;
+                    out.status = status;
+                    out.live_type = row_type;
+                    out.chars = c.chars(q.blob(2));
+                    out.live_behind = out.newest_idx != null and row_idx != null and out.newest_idx.? > row_idx.?;
+                }
             }
         } else |_| {
             classifySqliteErr(db, &lock_error, &query_error);
+        }
+        if (out.status != 9) {
+            const approve_sql = try c.fmt(a, "SELECT {s},status,{s},{s} FROM steps WHERE status = 9 ORDER BY {s} DESC LIMIT 1", .{ order, payload.?, if (has_type) "step_type" else "NULL", order });
+            if (Query.init(a, db, approve_sql)) |q| {
+                defer q.deinit();
+                const has_row = q.next() catch blk: {
+                    classifySqliteErr(db, &lock_error, &query_error);
+                    break :blk false;
+                };
+                if (has_row) {
+                    const row_idx = q.integer(0);
+                    out.live = true;
+                    out.live_idx = row_idx;
+                    out.status = 9;
+                    out.live_type = q.integer(3);
+                    out.chars = null;
+                    out.live_behind = out.newest_idx != null and row_idx != null and out.newest_idx.? > row_idx.?;
+                }
+            } else |_| {
+                classifySqliteErr(db, &lock_error, &query_error);
+            }
         }
     }
     if (out.live and metadata != null and payload != null) {
@@ -1094,20 +1131,25 @@ fn probeRunState(a: A, dbpath: []const u8, db_mtime_sec: ?f64, meta: V, summary:
     }
     const last_event = c.str(c.get(meta, "lastEvent"));
     const stop_at = c.timestamp(c.str(c.get(meta, "updatedAt")));
-    if (c.eq(last_event, "Stop") and stop_at != null and !sum_running and (db_mtime_sec == null or db_mtime_sec.? <= stop_at.? + 3.0)) {
-        return "idle";
-    }
     const event_active = c.eq(last_event, "PreInvocation") or c.eq(last_event, "PostInvocation");
     const recently_modified = db_mtime_sec != null and (now - db_mtime_sec.?) <= 180.0;
     if (!sum_active and !event_active and !recently_modified) {
         return "idle";
     }
+    const stopped_clean_candidate = c.eq(last_event, "Stop") and stop_at != null and !sum_active and (db_mtime_sec == null or db_mtime_sec.? <= stop_at.? + 3.0);
     if (!c.sig(dbpath).exists) {
-        return if (sum_running) "running" else "idle";
+        return if (stopped_clean_candidate) "idle" else if (sum_running) "running" else "idle";
     }
-    const opened = openReadOnlyDb(a, dbpath) catch return if (sum_running) "running" else "idle";
-    const db = opened.db orelse return if (sum_running) "running" else "idle";
+    const opened = openReadOnlyDb(a, dbpath) catch return if (stopped_clean_candidate) "idle" else if (sum_running) "running" else "idle";
+    const db = opened.db orelse return if (stopped_clean_candidate) "idle" else if (sum_running) "running" else "idle";
     defer _ = sqlite3_close(db);
+    if (Query.init(a, db, "SELECT 1 FROM steps WHERE status = 9 LIMIT 1")) |aq| {
+        defer aq.deinit();
+        if (aq.next() catch false) return "waiting_approval";
+    } else |_| {}
+    if (stopped_clean_candidate) {
+        return "idle";
+    }
     const q = Query.init(a, db, "SELECT status FROM steps ORDER BY idx DESC LIMIT 8") catch
         (Query.init(a, db, "SELECT status FROM steps ORDER BY rowid DESC LIMIT 8") catch return if (sum_running) "running" else "idle");
     defer q.deinit();
@@ -1376,47 +1418,95 @@ fn recent(a: A, runtime: *Runtime, root: []const u8, peer_root: ?[]const u8, hoo
         items[0].at = 0;
         count = @min(count + 1, max_recent_cache);
     }
-    var out = c.arr(a);
-    var probed_count: usize = 0;
-    for (items[0..count]) |item| {
-        if (out.array.items.len >= max_recent_output) break;
-        const id = try a.dupe(u8, &item.id);
-        const meta = c.get(c.get(hooks, "sessions"), id);
-        const sum = summaries.get(id);
-        const is_subagent = if (sum) |sm| sm.isSubagent() else false;
-        const last_event = c.str(c.get(meta, "lastEvent"));
-        const is_active = c.eq(id, active);
-        const sum_active = if (sum) |sm| sm.isSummaryActive() else false;
-        const event_active = c.eq(last_event, "PreInvocation") or c.eq(last_event, "PostInvocation");
-        const db_mtime_sec: ?f64 = if (item.at > 0) @as(f64, @floatFromInt(item.at)) / 1e9 else null;
-        const recently_modified = db_mtime_sec != null and (now - db_mtime_sec.?) <= 180.0;
-        const should_open = !runtime.summary_only and probed_count < max_bg_probes and (sum_active or event_active or recently_modified);
-        if (should_open) probed_count += 1;
-        const dbpath = if (should_open) try conversationDbPath(a, root, peer_root, id) else "";
-        const run_state = probeRunState(a, dbpath, db_mtime_sec, meta, sum, now, should_open);
-        if (is_subagent and !is_active) {
-            if (runtime.summary_only) {
-                if (!sum_active and !event_active) continue;
-            } else {
-                if (c.eq(run_state, "idle")) continue;
+    var sum_it = summaries.iterator();
+    while (sum_it.next()) |entry| {
+        const sid = entry.key_ptr.*;
+        if (!c.validId(sid) or !entry.value_ptr.isSummaryActive()) continue;
+        var exists = false;
+        for (items[0..count]) |item| {
+            if (c.eq(&item.id, sid)) {
+                exists = true;
+                break;
             }
         }
-        var row = c.object(a);
-        try c.put(a, &row, "conversationId", c.s(id));
-        try c.put(a, &row, "shortId", c.s(id[0..8]));
-        try c.put(a, &row, "title", c.s(if (sum) |sm| sm.title else ""));
-        try c.put(a, &row, "isSubagent", c.b(is_subagent));
-        try c.put(a, &row, "agentName", c.s(if (sum) |sm| sm.agent_name else ""));
-        try c.put(a, &row, "runState", c.s(run_state));
-        try c.put(a, &row, "modelName", c.s(c.str(c.get(meta, "modelName"))));
-        try c.put(a, &row, "workspace", c.s(std.fs.path.basename(c.str(c.get(meta, "cwd")))));
-        try c.put(a, &row, "updatedAt", if (item.at == 0) c.get(hooks, "updatedAt") else try timeValue(a, @as(f64, @floatFromInt(item.at)) / 1e9));
-        try c.put(a, &row, "isActive", c.b(is_active));
-        try c.put(a, &row, "transcriptPath", c.s(try transcriptPath(a, root, peer_root, meta, id)));
-        try c.put(a, &row, "lastEvent", c.s(last_event));
-        try c.put(a, &row, "terminalEnv", c.get(meta, "terminalEnv"));
-        try c.put(a, &row, "clientKind", c.s(sessionClientKind(meta, "")));
-        try c.add(&out, row);
+        if (exists) continue;
+        var at: i128 = 0;
+        if (conversationDbPath(a, root, peer_root, sid)) |p| {
+            const st = std.fs.cwd().statFile(p) catch null;
+            const wal = if (c.fmt(a, "{s}-wal", .{p})) |wp| (std.fs.cwd().statFile(wp) catch null) else |_| null;
+            if (st != null or wal != null) {
+                at = @max(if (st) |s| s.mtime else 0, if (wal) |w| w.mtime else 0);
+            }
+        } else |_| {}
+        if (count < max_recent_cache) {
+            @memcpy(&items[count].id, sid[0..36]);
+            items[count].at = at;
+            count += 1;
+        } else {
+            var replace_idx: ?usize = null;
+            var idx: usize = count;
+            while (idx > 0) : (idx -= 1) {
+                const existing = &items[idx - 1];
+                if (c.eq(&existing.id, active)) continue;
+                const existing_active = if (summaries.get(&existing.id)) |esm| esm.isSummaryActive() else false;
+                if (existing_active) continue;
+                replace_idx = idx - 1;
+                break;
+            }
+            if (replace_idx) |ri| {
+                @memcpy(&items[ri].id, sid[0..36]);
+                items[ri].at = at;
+            }
+        }
+    }
+    var out = c.arr(a);
+    var probed_count: usize = 0;
+    var emitted: [max_recent_cache + 1]bool = @splat(false);
+    for (0..2) |pass| {
+        for (items[0..count], 0..) |item, idx| {
+            if (out.array.items.len >= max_recent_output) break;
+            if (emitted[idx]) continue;
+            const id = try a.dupe(u8, &item.id);
+            const meta = c.get(c.get(hooks, "sessions"), id);
+            const sum = summaries.get(id);
+            const is_subagent = if (sum) |sm| sm.isSubagent() else false;
+            const last_event = c.str(c.get(meta, "lastEvent"));
+            const is_active = c.eq(id, active);
+            const sum_active = if (sum) |sm| sm.isSummaryActive() else false;
+            const event_active = c.eq(last_event, "PreInvocation") or c.eq(last_event, "PostInvocation");
+            const priority = is_active or sum_active or event_active;
+            if (pass == 0 and !priority) continue;
+            emitted[idx] = true;
+            const db_mtime_sec: ?f64 = if (item.at > 0) @as(f64, @floatFromInt(item.at)) / 1e9 else null;
+            const recently_modified = db_mtime_sec != null and (now - db_mtime_sec.?) <= 180.0;
+            const should_open = !runtime.summary_only and probed_count < max_bg_probes and (sum_active or event_active or recently_modified);
+            if (should_open) probed_count += 1;
+            const dbpath = if (should_open) try conversationDbPath(a, root, peer_root, id) else "";
+            const run_state = probeRunState(a, dbpath, db_mtime_sec, meta, sum, now, should_open);
+            if (is_subagent and !is_active) {
+                if (runtime.summary_only) {
+                    if (!sum_active and !event_active) continue;
+                } else {
+                    if (c.eq(run_state, "idle")) continue;
+                }
+            }
+            var row = c.object(a);
+            try c.put(a, &row, "conversationId", c.s(id));
+            try c.put(a, &row, "shortId", c.s(id[0..8]));
+            try c.put(a, &row, "title", c.s(if (sum) |sm| sm.title else ""));
+            try c.put(a, &row, "isSubagent", c.b(is_subagent));
+            try c.put(a, &row, "agentName", c.s(if (sum) |sm| sm.agent_name else ""));
+            try c.put(a, &row, "runState", c.s(run_state));
+            try c.put(a, &row, "modelName", c.s(c.str(c.get(meta, "modelName"))));
+            try c.put(a, &row, "workspace", c.s(std.fs.path.basename(c.str(c.get(meta, "cwd")))));
+            try c.put(a, &row, "updatedAt", if (item.at == 0) c.get(hooks, "updatedAt") else try timeValue(a, @as(f64, @floatFromInt(item.at)) / 1e9));
+            try c.put(a, &row, "isActive", c.b(is_active));
+            try c.put(a, &row, "transcriptPath", c.s(try transcriptPath(a, root, peer_root, meta, id)));
+            try c.put(a, &row, "lastEvent", c.s(last_event));
+            try c.put(a, &row, "terminalEnv", c.get(meta, "terminalEnv"));
+            try c.put(a, &row, "clientKind", c.s(sessionClientKind(meta, "")));
+            try c.add(&out, row);
+        }
     }
     return out;
 }
@@ -1802,12 +1892,16 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
     const hook_age_sec: ?f64 = if (hook_at) |at| now - at else null;
     const stopped_recently = c.eq(hook_event, "Stop") and hook_age_sec != null and hook_age_sec.? >= -5 and hook_age_sec.? <= settings.limits.stop_ttl_sec;
     const is_stop = hook_at != null and c.eq(hook_event, "Stop");
+    // Tool steps blocked on user approval (status == 9) do not stream
+    // characters and can sit behind a parallel finished tool step or a stale
+    // Stop event, so exempt them from both the Stop and residue checks.
+    const is_waiting_approval = db.live and db.status == 9;
     // What expires after `stop_ttl_sec` is the chip, not the verdict: if the
     // database and its active row did not change since the Stop, the row is
     // still finished and must not come back as a live stream.
     const last_user = if (has_log) tracker.user else null;
-    const stop_scope = if (is_stop) runtime.stopScope(id, &db, hook_at, last_user, now) else StopScope{};
-    const stop_suppressed = is_stop and stop_scope.covers_live;
+    const stop_scope = if (is_stop and !is_waiting_approval) runtime.stopScope(id, &db, hook_at, last_user, now) else StopScope{};
+    const stop_suppressed = is_stop and !is_waiting_approval and stop_scope.covers_live;
     // Sample growth for every live row, including a stopped or behind row: both
     // the residue guard and the post-Stop growth escape need to know whether the
     // text moved, and not sampling here would deadlock that decision.
@@ -1817,10 +1911,7 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
     const chars_idle_sec = runtime.charsIdleSec(id, now);
     // A leftover active row from an old round hides behind a finished step. It
     // stays live while its text grows, then drops out instead of being sold as
-    // a new stream. Tool steps blocked on user approval (status == 9) do not
-    // stream characters and can sit behind a parallel finished tool step, so
-    // exempt them from the text-growth residue check.
-    const is_waiting_approval = db.live and db.status == 9;
+    // a new stream.
     const stale_behind = db.live and db.live_behind and !is_waiting_approval and (chars_idle_sec == null or chars_idle_sec.? >= settings.limits.stall_sec);
     const effective_db_live = db.live and !stop_suppressed and !stale_behind;
     const hook_model = c.str(c.get(meta, "modelName"));
@@ -1829,7 +1920,7 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
         .hook_event = hook_event,
         .hook_age_sec = hook_age_sec,
         .hook_connected = active.len > 0,
-        .stop_current = !stopped_recently or stop_scope.current,
+        .stop_current = !stopped_recently or (!is_waiting_approval and stop_scope.current),
         .live = effective_db_live,
         .live_chars = db.chars,
         .live_status = db.status,
@@ -1840,6 +1931,9 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
         .model = if (hook_model.len > 0) hook_model else model,
         .prev_model = if (db.latest) |rec| rec.model else "",
         .termination = c.str(c.get(meta, "terminationReason")),
+        .stop_error = c.str(c.get(meta, "stopError")),
+        .newest_step_type = db.newest_type,
+        .newest_step_status = db.newest_status,
         .evidence_trusted = db_usable or log_usable,
     };
     const session_out = session.evaluate(evidence, settings.limits);
@@ -1994,4 +2088,176 @@ test "generation decodes host contextWindowMetadata when requested" {
     const skipped = generation(1, raw.items, false).?;
     try std.testing.expectEqual(@as(?i64, null), skipped.max_context);
     try std.testing.expectEqual(@as(?i64, null), skipped.est_context);
+}
+
+extern "c" fn sqlite3_exec(?*anyopaque, [*:0]const u8, ?*const anyopaque, ?*anyopaque, ?*?[*:0]u8) c_int;
+
+fn execTestSql(db: ?*anyopaque, sql: [:0]const u8) !void {
+    if (sqlite3_exec(db, sql, null, null, null) != 0) return error.SQLiteExec;
+}
+
+fn openRwTestDb(path: [:0]const u8) !?*anyopaque {
+    var db: ?*anyopaque = null;
+    if (sqlite3_open_v2(path, &db, 6, null) != 0) {
+        if (db != null) _ = sqlite3_close(db);
+        return error.SQLiteOpen;
+    }
+    return db;
+}
+
+fn writeTestHooksJson(a: A, data_dir: []const u8, id: []const u8, termination: []const u8, stop_error: []const u8, updated_at: []const u8) !void {
+    try std.fs.cwd().makePath(data_dir);
+    var root = c.object(a);
+    try c.put(a, &root, "activeConversationId", c.s(id));
+    try c.put(a, &root, "updatedAt", c.s(updated_at));
+    var sessions = c.object(a);
+    var meta = c.object(a);
+    try c.put(a, &meta, "conversationId", c.s(id));
+    try c.put(a, &meta, "lastEvent", c.s("Stop"));
+    try c.put(a, &meta, "updatedAt", c.s(updated_at));
+    try c.put(a, &meta, "terminationReason", c.s(termination));
+    try c.put(a, &meta, "stopError", c.s(stop_error));
+    try c.put(a, &sessions, id, meta);
+    try c.put(a, &root, "sessions", sessions);
+    const json = try c.json(a, root);
+    const path = try c.join(a, &.{ data_dir, "active_session.json" });
+    try std.fs.cwd().writeFile(.{ .sub_path = path, .data = json });
+}
+
+test "readDb and probeRunState prioritize status 9 under parallel running steps" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+
+    // Case 1: idx=51 status=9 beneath idx=52..54 status=1 (within LIMIT 8)
+    const db1_path = try a.dupeZ(u8, try c.join(a, &.{ root, "db1.db" }));
+    {
+        const db = try openRwTestDb(db1_path);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB); CREATE INDEX idx_steps_status ON steps(status);");
+        try execTestSql(db, "INSERT INTO steps VALUES (51,9,21,X'01'),(52,1,21,X'01'),(53,1,21,X'01'),(54,1,21,X'01');");
+    }
+    const r1 = try readDb(a, db1_path, false);
+    try std.testing.expect(r1.live);
+    try std.testing.expectEqual(@as(?i64, 9), r1.status);
+    try std.testing.expectEqual(@as(?i64, 51), r1.live_idx);
+    try std.testing.expect(r1.live_behind);
+    try std.testing.expectEqualStrings("waiting_approval", probeRunState(a, db1_path, @floatFromInt(std.time.timestamp()), .null, null, @floatFromInt(std.time.timestamp()), true));
+
+    // Case 2: idx=51 status=9 beneath idx=52..62 status=1 (beyond LIMIT 8)
+    const db2_path = try a.dupeZ(u8, try c.join(a, &.{ root, "db2.db" }));
+    {
+        const db = try openRwTestDb(db2_path);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB); CREATE INDEX idx_steps_status ON steps(status);");
+        try execTestSql(db, "INSERT INTO steps VALUES (51,9,21,X'01'),(52,1,21,X'01'),(53,1,21,X'01'),(54,1,21,X'01'),(55,1,21,X'01'),(56,1,21,X'01'),(57,1,21,X'01'),(58,1,21,X'01'),(59,1,21,X'01'),(60,1,21,X'01'),(61,1,21,X'01'),(62,1,21,X'01');");
+    }
+    const r2 = try readDb(a, db2_path, false);
+    try std.testing.expect(r2.live);
+    try std.testing.expectEqual(@as(?i64, 9), r2.status);
+    try std.testing.expectEqual(@as(?i64, 51), r2.live_idx);
+    try std.testing.expect(r2.live_behind);
+    try std.testing.expectEqualStrings("waiting_approval", probeRunState(a, db2_path, @floatFromInt(std.time.timestamp()), .null, null, @floatFromInt(std.time.timestamp()), true));
+}
+
+test "snapshot handles compact TERMINAL_CUSTOM_HOOK as idle and status 9 over stale Stop as waiting_approval" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    const conv_dir = try c.join(a, &.{ root, "conversations" });
+    const data_dir = try c.join(a, &.{ root, "plugin_data", "agy-desktop-status" });
+    try std.fs.cwd().makePath(conv_dir);
+    const now_sec = std.time.timestamp();
+    const now_iso = try c.iso(a, now_sec);
+
+    const compact_id = "11111111-1111-1111-1111-111111111111";
+    const compact_db = try a.dupeZ(u8, try c.join(a, &.{ conv_dir, "11111111-1111-1111-1111-111111111111.db" }));
+    {
+        const db = try openRwTestDb(compact_db);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB);");
+        try execTestSql(db, "INSERT INTO steps VALUES (350,3,14,X'01'),(351,3,23,X'01');");
+    }
+    try writeTestHooksJson(a, data_dir, compact_id, "TERMINAL_CUSTOM_HOOK", "", now_iso);
+    var runtime: Runtime = .{};
+    defer runtime.deinit();
+    const cfg: Config = .{
+        .root = root,
+        .data = data_dir,
+        .quota = try c.join(a, &.{ data_dir, "quota.json" }),
+        .settings = try c.join(a, &.{ data_dir, "settings.json" }),
+    };
+    const compact_snap = try snapshot(a, &runtime, cfg, compact_id);
+    try std.testing.expectEqualStrings("idle", c.str(c.get(c.get(compact_snap, "session"), "state")));
+
+    const approve_id = "22222222-2222-2222-2222-222222222222";
+    const approve_db = try a.dupeZ(u8, try c.join(a, &.{ conv_dir, "22222222-2222-2222-2222-222222222222.db" }));
+    {
+        const db = try openRwTestDb(approve_db);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB);");
+        try execTestSql(db, "INSERT INTO steps VALUES (50,9,21,X'01');");
+    }
+    try writeTestHooksJson(a, data_dir, approve_id, "NO_TOOL_CALL", "", now_iso);
+    const approve_snap = try snapshot(a, &runtime, cfg, approve_id);
+    try std.testing.expectEqualStrings("waiting_approval", c.str(c.get(c.get(approve_snap, "session"), "code")));
+}
+
+test "recent retains older CASCADE_RUN_STATUS_RUNNING db alongside 16 newer idle dbs" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    const conv_dir = try c.join(a, &.{ root, "conversations" });
+    try std.fs.cwd().makePath(conv_dir);
+
+    const old_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const old_db_path = try c.join(a, &.{ conv_dir, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.db" });
+    {
+        const db = try openRwTestDb(try a.dupeZ(u8, old_db_path));
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB);");
+        try execTestSql(db, "INSERT INTO steps VALUES (1,1,21,X'01');");
+    }
+    const old_f = try std.fs.cwd().openFile(old_db_path, .{ .mode = .read_write });
+    try old_f.updateTimes(1000 * std.time.ns_per_s, 1000 * std.time.ns_per_s);
+    old_f.close();
+
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        const id = try c.fmt(a, "bbbbbbbb-bbbb-bbbb-bbbb-{d:0>12}", .{i});
+        const p = try c.join(a, &.{ conv_dir, try c.fmt(a, "{s}.db", .{id}) });
+        const db = try openRwTestDb(try a.dupeZ(u8, p));
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB);");
+        try execTestSql(db, "INSERT INTO steps VALUES (1,3,14,X'01');");
+    }
+
+    const sum_db_path = try a.dupeZ(u8, try c.join(a, &.{ root, "conversation_summaries.db" }));
+    {
+        const db = try openRwTestDb(sum_db_path);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, status TEXT, agent_name TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, not_fully_idle INTEGER);");
+        try execTestSql(db, "INSERT INTO conversation_summaries VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','Pinned Active','CASCADE_RUN_STATUS_RUNNING','','',0,0);");
+    }
+
+    var runtime: Runtime = .{};
+    defer runtime.deinit();
+    const out = try recent(a, &runtime, root, null, c.object(a), @floatFromInt(std.time.timestamp()));
+    var found_old = false;
+    for (out.array.items) |row| {
+        if (c.eq(c.str(c.get(row, "conversationId")), old_id)) {
+            found_old = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_old);
 }

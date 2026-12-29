@@ -411,6 +411,24 @@ MainActor.assumeIsolated {
     assert(approvalStore.activePeek?.statusText == "等待确认")
     approvalStore.shutdown()
 
+    // Fallback primary task absent from recentTasks must carry next.code into peek transitions.
+    let fallbackStore = NotchStore(backendPath: "/nonexistent", dataDir: tmp.path, demoMode: true)
+    var fallbackInit = NotchSnapshot()
+    fallbackInit.conversationId = "fallback-1"
+    fallbackInit.title = "Fallback Task"
+    fallbackInit.state = .running
+    fallbackInit.stateLabel = "生成中"
+    fallbackInit.code = "streaming"
+    fallbackInit.isActive = true
+    fallbackStore.applyFetchedSnapshot(fallbackInit)
+    var fallbackWait = fallbackInit
+    fallbackWait.state = .waiting
+    fallbackWait.stateLabel = "等待确认"
+    fallbackWait.code = "waiting_approval"
+    fallbackStore.applyFetchedSnapshot(fallbackWait)
+    assert(fallbackStore.activePeek?.statusText == "等待确认")
+    fallbackStore.shutdown()
+
     // Tool call formatting: real transcript.jsonl "args" (JSON-encoded strings) and legacy "arguments".
     assert(NotchStore.formatToolCall([
         "name": "run_command",
