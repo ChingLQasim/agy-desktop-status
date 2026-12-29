@@ -562,5 +562,205 @@ MainActor.assumeIsolated {
     histClient.close()
     NotchStore.clearIdleSummaryCache()
 
+    // M2: NotchSingleInstanceLock acquires exclusively with FD_CLOEXEC and fails closed on open error.
+    let singleLockPath = tmp.appendingPathComponent("single-instance.lock").path
+    let fd1 = NotchSingleInstanceLock.acquire(lockPath: singleLockPath)
+    assert(fd1 >= 0)
+    assert((fcntl(fd1, F_GETFD) & FD_CLOEXEC) != 0)
+    assert(NotchSingleInstanceLock.acquire(lockPath: singleLockPath) < 0)
+    // Directory path and child-under-regular-file path must fail-closed (< 0).
+    assert(NotchSingleInstanceLock.acquire(lockPath: tmp.path, maxOpenAttempts: 1, retryDelaySeconds: 0) < 0)
+    assert(NotchSingleInstanceLock.acquire(lockPath: "\(singleLockPath)/nested.lock", maxOpenAttempts: 1, retryDelaySeconds: 0) < 0)
+    close(fd1)
+    let fd2 = NotchSingleInstanceLock.acquire(lockPath: singleLockPath)
+    assert(fd2 >= 0)
+    close(fd2)
+
+    // M3: Shared probe deadline bounds slow sub-probes and marks unprobed candidates unknown.
+    let slowLog = tmp.appendingPathComponent("slow-requests.jsonl")
+    let slowScript = tmp.appendingPathComponent("slow-backend")
+    let slowRecent: [[String: Any]] = (0..<6).map {
+        ["conversationId": "slow-\($0)", "lastEvent": "PreInvocation"]
+    }
+    let slowPrimaryData = try! JSONSerialization.data(withJSONObject: [
+        "found": true,
+        "conversationId": "slow-primary",
+        "session": ["state": "idle", "label": "就绪", "code": "idle"],
+        "recentConversations": slowRecent
+    ])
+    let slowPrimaryQuoted = String(data: slowPrimaryData, encoding: .utf8)!.replacingOccurrences(of: "'", with: "'\\''")
+    try! """
+    #!/bin/sh
+    while IFS= read -r line; do
+      printf '%s\\n' "$line" >> '\(slowLog.path)'
+      case "$line" in
+        *'"conversationId":"auto"'*)
+          printf '%s\\n' '\(slowPrimaryQuoted)'
+          ;;
+        *)
+          sleep 0.4
+          printf '{"found":true,"conversationId":"slow-sub","session":{"state":"running","label":"生成中","code":"streaming"}}\\n'
+          ;;
+      esac
+    done
+    """.write(to: slowScript, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slowScript.path)
+    let slowClient = BackendLinesClient(backendPath: slowScript.path, dataDir: tmp.path)
+    let slowStart = Date()
+    let slowSnap = NotchStore.fetchSnapshot(
+        client: slowClient,
+        backendPath: slowScript.path,
+        previouslyActiveIds: [],
+        probeBudgetSeconds: 0.55
+    )!
+    let slowElapsed = Date().timeIntervalSince(slowStart)
+    assert(slowElapsed < 1.8)
+    assert(slowSnap.activeCountTruncated)
+    assert(slowSnap.recentTasks.contains { $0.stateLabel == "状态未知" && $0.code == "unknown" })
+    slowClient.close()
+
+    // M3: Historical idle probe budget is separated from active probes.
+    NotchStore.clearIdleSummaryCache()
+    let histBudgetLog = tmp.appendingPathComponent("hist-budget.jsonl")
+    let histBudgetScript = tmp.appendingPathComponent("hist-budget-backend")
+    let histBudgetRecent: [[String: Any]] = (0..<4).map {
+        ["conversationId": "hbud-\($0)", "lastEvent": "Stop", "updatedAt": oldIso1]
+    }
+    let histBudgetPrimary = String(data: try! JSONSerialization.data(withJSONObject: [
+        "found": true,
+        "conversationId": "hbud-primary",
+        "session": ["state": "idle", "label": "就绪", "code": "idle"],
+        "recentConversations": histBudgetRecent
+    ]), encoding: .utf8)!.replacingOccurrences(of: "'", with: "'\\''")
+    try! """
+    #!/bin/sh
+    while IFS= read -r line; do
+      printf '%s\\n' "$line" >> '\(histBudgetLog.path)'
+      case "$line" in
+        *'"conversationId":"auto"'*)
+          printf '%s\\n' '\(histBudgetPrimary)'
+          ;;
+        *)
+          printf '{"found":true,"conversationId":"hbud","contextPct":30.0,"dbUpdatedAt":"%s","session":{"state":"idle","label":"就绪","code":"idle"}}\\n' '\(oldIso1)'
+          ;;
+      esac
+    done
+    """.write(to: histBudgetScript, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: histBudgetScript.path)
+    let histBudgetClient = BackendLinesClient(backendPath: histBudgetScript.path, dataDir: tmp.path)
+    _ = NotchStore.fetchSnapshot(
+        client: histBudgetClient,
+        backendPath: histBudgetScript.path,
+        previouslyActiveIds: [],
+        maxHistoricalProbes: 2
+    )!
+    let hbudReqs = try! String(contentsOf: histBudgetLog, encoding: .utf8).split(separator: "\n")
+    assert(hbudReqs.count == 3)
+    histBudgetClient.close()
+    NotchStore.clearIdleSummaryCache()
+
+    // M5: Historical idle probe failure must mark unknown (not 已完成) and must not cache.
+    let hfailLog = tmp.appendingPathComponent("hfail.jsonl")
+    let hfailScript = tmp.appendingPathComponent("hfail-backend")
+    try! """
+    #!/bin/sh
+    while IFS= read -r line; do
+      printf '%s\\n' "$line" >> '\(hfailLog.path)'
+      case "$line" in
+        *'"conversationId":"hist-fail"'*)
+          printf '{"error":"telemetry unavailable"}\\n'
+          ;;
+        *)
+          printf '{"found":true,"conversationId":"hfail-primary","session":{"state":"idle","label":"就绪","code":"idle"},"recentConversations":[{"conversationId":"hist-fail","lastEvent":"Stop","updatedAt":"%s"}]}\\n' '\(oldIso1)'
+          ;;
+      esac
+    done
+    """.write(to: hfailScript, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hfailScript.path)
+    let hfailClient = BackendLinesClient(backendPath: hfailScript.path, dataDir: tmp.path)
+    let hfailSnap = NotchStore.fetchSnapshot(client: hfailClient, backendPath: hfailScript.path, previouslyActiveIds: [])!
+    assert(hfailSnap.recentTasks.count == 2)
+    assert(hfailSnap.recentTasks[1].id == "hist-fail")
+    assert(hfailSnap.recentTasks[1].stateLabel == "状态未知")
+    assert(hfailSnap.recentTasks[1].code == "unknown")
+    hfailClient.close()
+    let hfailClient2 = BackendLinesClient(backendPath: hfailScript.path, dataDir: tmp.path)
+    let hfailSnap2 = NotchStore.fetchSnapshot(client: hfailClient2, backendPath: hfailScript.path, previouslyActiveIds: [])!
+    assert(hfailSnap2.recentTasks[1].stateLabel == "状态未知")
+    assert(hfailSnap2.recentTasks[1].code == "unknown")
+    hfailClient2.close()
+    let hfailReqs = try! String(contentsOf: hfailLog, encoding: .utf8).split(separator: "\n")
+    assert(hfailReqs.count == 4)
+    NotchStore.clearIdleSummaryCache()
+
+    // M6: Concurrent write guard skips caching when sub-probe dbUpdatedAt mismatches itemUpdatedAt.
+    let hraceLog = tmp.appendingPathComponent("hrace.jsonl")
+    let hraceDbUpdatedFile = tmp.appendingPathComponent("hrace-db-updated.txt")
+    try! oldIso2.write(to: hraceDbUpdatedFile, atomically: true, encoding: .utf8)
+    let hraceScript = tmp.appendingPathComponent("hrace-backend")
+    try! """
+    #!/bin/sh
+    while IFS= read -r line; do
+      printf '%s\\n' "$line" >> '\(hraceLog.path)'
+      db_upd=$(cat '\(hraceDbUpdatedFile.path)')
+      case "$line" in
+        *'"conversationId":"hist-race"'*)
+          printf '{"found":true,"conversationId":"hist-race","contextPct":77.0,"dbUpdatedAt":"%s","session":{"state":"idle","label":"就绪","code":"idle"}}\\n' "$db_upd"
+          ;;
+        *)
+          printf '{"found":true,"conversationId":"hrace-primary","session":{"state":"idle","label":"就绪","code":"idle"},"recentConversations":[{"conversationId":"hist-race","lastEvent":"Stop","updatedAt":"%s"}]}\\n' '\(oldIso1)'
+          ;;
+      esac
+    done
+    """.write(to: hraceScript, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hraceScript.path)
+    let hraceClient = BackendLinesClient(backendPath: hraceScript.path, dataDir: tmp.path)
+    _ = NotchStore.fetchSnapshot(client: hraceClient, backendPath: hraceScript.path, previouslyActiveIds: [])!
+    // Mismatched dbUpdatedAt must NOT cache; second fetch must re-probe (total 4 requests).
+    _ = NotchStore.fetchSnapshot(client: hraceClient, backendPath: hraceScript.path, previouslyActiveIds: [])!
+    assert(try! String(contentsOf: hraceLog, encoding: .utf8).split(separator: "\n").count == 4)
+    // Once dbUpdatedAt matches itemUpdatedAt, it caches and hits on the next fetch (total 6 -> 7 requests).
+    try! oldIso1.write(to: hraceDbUpdatedFile, atomically: true, encoding: .utf8)
+    _ = NotchStore.fetchSnapshot(client: hraceClient, backendPath: hraceScript.path, previouslyActiveIds: [])!
+    _ = NotchStore.fetchSnapshot(client: hraceClient, backendPath: hraceScript.path, previouslyActiveIds: [])!
+    assert(try! String(contentsOf: hraceLog, encoding: .utf8).split(separator: "\n").count == 7)
+    hraceClient.close()
+    NotchStore.clearIdleSummaryCache()
+
+    // L3: Backend failure teardown clears idleSummaryCache so a restarted backend never hits stale entries.
+    let hclearCtxFile = tmp.appendingPathComponent("hclear-ctx.txt")
+    try! "40.0".write(to: hclearCtxFile, atomically: true, encoding: .utf8)
+    let hclearScript = tmp.appendingPathComponent("hclear-backend")
+    try! """
+    #!/bin/sh
+    while IFS= read -r line; do
+      ctx=$(cat '\(hclearCtxFile.path)')
+      case "$line" in
+        *'"conversationId":"hist-clear"'*)
+          printf '{"found":true,"conversationId":"hist-clear","contextPct":%s,"dbUpdatedAt":"%s","session":{"state":"idle","label":"就绪","code":"idle"}}\\n' "$ctx" '\(oldIso1)'
+          ;;
+        *)
+          printf '{"found":true,"conversationId":"hclear-primary","session":{"state":"idle","label":"就绪","code":"idle"},"recentConversations":[{"conversationId":"hist-clear","lastEvent":"Stop","updatedAt":"%s"}]}\\n' '\(oldIso1)'
+          ;;
+      esac
+    done
+    """.write(to: hclearScript, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hclearScript.path)
+    let hclearClient = BackendLinesClient(backendPath: hclearScript.path, dataDir: tmp.path)
+    let clearSnap1 = NotchStore.fetchSnapshot(client: hclearClient, backendPath: hclearScript.path, previouslyActiveIds: [])!
+    assert(clearSnap1.recentTasks[1].contextPct == 40.0)
+    hclearClient.close()
+    // Trigger recordFailureAndTeardownLocked on a failing client.
+    let boomClient = BackendLinesClient(backendPath: badPath, dataDir: tmp.path)
+    _ = boomClient.request(conversationId: "auto")
+    boomClient.close()
+    // Same updatedAt must re-probe now that the cache was cleared.
+    try! "55.0".write(to: hclearCtxFile, atomically: true, encoding: .utf8)
+    let hclearClient2 = BackendLinesClient(backendPath: hclearScript.path, dataDir: tmp.path)
+    let clearSnap2 = NotchStore.fetchSnapshot(client: hclearClient2, backendPath: hclearScript.path, previouslyActiveIds: [])!
+    assert(clearSnap2.recentTasks[1].contextPct == 55.0)
+    hclearClient2.close()
+    NotchStore.clearIdleSummaryCache()
+
     print("macOS notch regressions passed")
 }

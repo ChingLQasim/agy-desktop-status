@@ -322,10 +322,10 @@ if [[ -n "${LOCAL_DIR}" ]]; then
     rm -rf "${TARGET_DIR}"
     mkdir -p "${TARGET_DIR}"
     if command -v rsync >/dev/null 2>&1; then
-      rsync -a --exclude 'node_modules' --exclude '.DS_Store' --exclude '__pycache__' --exclude 'tests' "${LOCAL_DIR}/" "${TARGET_DIR}/"
+      rsync -a --exclude 'node_modules' --exclude '.DS_Store' "${LOCAL_DIR}/" "${TARGET_DIR}/"
     else
       cp -R "${LOCAL_DIR}/." "${TARGET_DIR}/"
-      rm -rf "${TARGET_DIR}/ui/node_modules" "${TARGET_DIR}/tests" "${TARGET_DIR}/__pycache__"
+      rm -rf "${TARGET_DIR}/ui/node_modules"
     fi
     strip_quarantine "${TARGET_DIR}"
     chmod +x "${TARGET_DIR}/install.sh" "${TARGET_DIR}/sidecars/status/agy-desktop-backend"

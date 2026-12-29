@@ -145,6 +145,38 @@ enum NotchAvoidanceMode: String, CaseIterable {
     }
 }
 
+enum NotchSingleInstanceLock {
+    static func acquire(
+        lockPath: String,
+        maxOpenAttempts: Int = 3,
+        retryDelaySeconds: TimeInterval = 0.025
+    ) -> Int32 {
+        let lockDir = URL(fileURLWithPath: lockPath).deletingLastPathComponent().path
+        try? FileManager.default.createDirectory(atPath: lockDir, withIntermediateDirectories: true)
+        let attempts = max(1, maxOpenAttempts)
+        var fd: Int32 = -1
+        for attempt in 0..<attempts {
+            fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+            if fd >= 0 { break }
+            let err = errno
+            let isTransient = err == EINTR || err == EAGAIN || err == EMFILE || err == ENFILE
+            if !isTransient || attempt + 1 >= attempts {
+                return -1
+            }
+            if retryDelaySeconds > 0 {
+                Thread.sleep(forTimeInterval: retryDelaySeconds)
+            }
+        }
+        guard fd >= 0 else { return -1 }
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            if errno == EINTR { continue }
+            close(fd)
+            return -1
+        }
+        return fd
+    }
+}
+
 enum BackendRequestResult {
     case success([String: Any])
     case backingOff
@@ -416,6 +448,7 @@ final class BackendLinesClient: @unchecked Sendable {
         consecutiveFailures += 1
         let delay = min(8.0, 0.5 * pow(2.0, Double(min(consecutiveFailures - 1, 4))))
         nextRetryAt = Date().addingTimeInterval(delay)
+        NotchStore.clearIdleSummaryCache()
         teardownLocked()
     }
 
@@ -1098,22 +1131,26 @@ final class NotchStore: ObservableObject {
         dataDir: String? = nil,
         conversationId: String,
         op: String = "brief",
-        includeShared: Bool = true
+        includeShared: Bool = true,
+        timeout: TimeInterval = 3.0,
+        allowFallback: Bool = true
     ) -> [String: Any]? {
-        switch client.request(conversationId: conversationId, op: op, includeShared: includeShared) {
+        let deadline = Date().addingTimeInterval(timeout)
+        switch client.request(conversationId: conversationId, op: op, includeShared: includeShared, timeout: timeout) {
         case .success(let served):
             return served
         case .backingOff:
             // Respect persistent client backoff: do not spawn one-shot fallback processes while backing off.
             return nil
         case .failed:
-            guard op != "config", client.beginFallbackAttempt() else { return nil }
+            let remaining = deadline.timeIntervalSinceNow
+            guard allowFallback, op != "config", remaining > 0.25, client.beginFallbackAttempt() else { return nil }
             let result = runBackendStatusFallback(
                 backendPath: backendPath,
                 dataDir: dataDir,
                 conversationId: conversationId,
                 dataRoot: client.dataRoot,
-                timeout: 3.0,
+                timeout: remaining,
                 cancelFD: client.cancellationFD
             )
             client.recordFallbackResult(success: result != nil)
@@ -1297,7 +1334,9 @@ final class NotchStore: ObservableObject {
         client: BackendLinesClient,
         backendPath: String,
         dataDir: String? = nil,
-        previouslyActiveIds: Set<String>
+        previouslyActiveIds: Set<String>,
+        probeBudgetSeconds: TimeInterval = 4.5,
+        maxHistoricalProbes: Int = 2
     ) -> NotchSnapshot? {
         var map: [String: ActiveTaskItem] = [:]
         for cid in previouslyActiveIds {
@@ -1319,7 +1358,9 @@ final class NotchStore: ObservableObject {
             client: client,
             backendPath: backendPath,
             dataDir: dataDir,
-            previouslyActiveTasks: map
+            previouslyActiveTasks: map,
+            probeBudgetSeconds: probeBudgetSeconds,
+            maxHistoricalProbes: maxHistoricalProbes
         )
     }
 
@@ -1327,9 +1368,11 @@ final class NotchStore: ObservableObject {
         client: BackendLinesClient,
         backendPath: String,
         dataDir: String? = nil,
-        previouslyActiveTasks: [String: ActiveTaskItem]
+        previouslyActiveTasks: [String: ActiveTaskItem],
+        probeBudgetSeconds: TimeInterval = 4.5,
+        maxHistoricalProbes: Int = 2
     ) -> NotchSnapshot? {
-        guard let json = queryBackend(client: client, backendPath: backendPath, dataDir: dataDir, conversationId: "auto") else {
+        guard let json = queryBackend(client: client, backendPath: backendPath, dataDir: dataDir, conversationId: "auto", timeout: 3.0) else {
             return nil
         }
 
@@ -1457,7 +1500,9 @@ final class NotchStore: ObservableObject {
             }
 
             let maxProbes = 8
+            let probeDeadline = Date().addingTimeInterval(probeBudgetSeconds)
             var probedCount = 0
+            var historicalProbes = 0
             for cand in candidates {
                 let item = cand.item
                 let cid = cand.cid
@@ -1483,9 +1528,19 @@ final class NotchStore: ObservableObject {
                 var preservedCmd: String? = nil
 
                 if cand.shouldProbe {
-                    if probedCount < maxProbes {
+                    let remaining = probeDeadline.timeIntervalSinceNow
+                    if probedCount < maxProbes && remaining > 0.15 {
                         probedCount += 1
-                        if let subJson = queryBackend(client: client, backendPath: backendPath, dataDir: dataDir, conversationId: cid, includeShared: false) {
+                        let subTimeout = min(1.5, remaining)
+                        if let subJson = queryBackend(
+                            client: client,
+                            backendPath: backendPath,
+                            dataDir: dataDir,
+                            conversationId: cid,
+                            includeShared: false,
+                            timeout: subTimeout,
+                            allowFallback: remaining > 0.5
+                        ) {
                             let parsed = parseStateAndSpeed(from: subJson)
                             active = parsed.isActive
                             state = parsed.state
@@ -1512,11 +1567,15 @@ final class NotchStore: ObservableObject {
                             if agentName.isEmpty, let subAgent = subJson["agentName"] as? String {
                                 agentName = subAgent
                             }
-                            if !active && !itemUpdatedAt.isEmpty {
+                            let subDbUpdatedAt = (subJson["dbUpdatedAt"] as? String) ?? ""
+                            if !active && !itemUpdatedAt.isEmpty && (subDbUpdatedAt.isEmpty || subDbUpdatedAt == itemUpdatedAt) {
                                 storeIdleSummary(
                                     cid: cid,
                                     summary: CachedIdleSummary(
                                         updatedAt: itemUpdatedAt,
+                                        state: state,
+                                        stateLabel: label,
+                                        code: code,
                                         tokPerSec: tok,
                                         contextPct: ctx,
                                         modelName: model,
@@ -1544,7 +1603,7 @@ final class NotchStore: ObservableObject {
                             code = "unknown"
                         }
                     } else {
-                        // Probe budget exhausted: do not misreport as completed.
+                        // Probe budget or shared deadline exhausted: do not misreport as completed.
                         activeCountTruncated = true
                         if let prev = previouslyActiveTasks[cid] {
                             active = prev.isRunning
@@ -1564,6 +1623,9 @@ final class NotchStore: ObservableObject {
                     }
                 } else if (allActiveTasks.count + inactiveRecent.count) < 4 {
                     if let cached = lookupIdleSummary(cid: cid, updatedAt: itemUpdatedAt) {
+                        state = cached.state
+                        label = cached.stateLabel
+                        code = cached.code
                         tok = cached.tokPerSec
                         ctx = cached.contextPct
                         if model.isEmpty { model = cached.modelName }
@@ -1571,10 +1633,22 @@ final class NotchStore: ObservableObject {
                         if summaryTitle.isEmpty { summaryTitle = cached.title }
                         if !isSubagent { isSubagent = cached.isSubagent }
                         if agentName.isEmpty { agentName = cached.agentName }
-                    } else if probedCount < maxProbes {
-                        probedCount += 1
-                        if let subJson = queryBackend(client: client, backendPath: backendPath, dataDir: dataDir, conversationId: cid, includeShared: false) {
+                    } else if historicalProbes < maxHistoricalProbes && probeDeadline.timeIntervalSinceNow >= 0.5 {
+                        historicalProbes += 1
+                        let subTimeout = min(1.0, probeDeadline.timeIntervalSinceNow)
+                        if let subJson = queryBackend(
+                            client: client,
+                            backendPath: backendPath,
+                            dataDir: dataDir,
+                            conversationId: cid,
+                            includeShared: false,
+                            timeout: subTimeout,
+                            allowFallback: false
+                        ) {
                             let parsed = parseStateAndSpeed(from: subJson)
+                            state = parsed.state
+                            label = parsed.label
+                            code = parsed.code
                             tok = parsed.tokPerSec
                             ctx = subJson["contextPct"] as? Double
                             if let subPath = subJson["transcriptPath"] as? String, !subPath.isEmpty {
@@ -1597,25 +1671,31 @@ final class NotchStore: ObservableObject {
                             }
                             if parsed.isActive {
                                 active = true
-                                state = parsed.state
-                                label = parsed.label
-                                code = parsed.code
                                 isLiveSpeed = parsed.isLiveSpeed
-                            } else if !itemUpdatedAt.isEmpty {
-                                storeIdleSummary(
-                                    cid: cid,
-                                    summary: CachedIdleSummary(
-                                        updatedAt: itemUpdatedAt,
-                                        tokPerSec: tok,
-                                        contextPct: ctx,
-                                        modelName: model,
-                                        workspaceName: ws,
-                                        title: summaryTitle,
-                                        isSubagent: isSubagent,
-                                        agentName: agentName
+                            } else {
+                                let subDbUpdatedAt = (subJson["dbUpdatedAt"] as? String) ?? ""
+                                if !itemUpdatedAt.isEmpty && (subDbUpdatedAt.isEmpty || subDbUpdatedAt == itemUpdatedAt) {
+                                    storeIdleSummary(
+                                        cid: cid,
+                                        summary: CachedIdleSummary(
+                                            updatedAt: itemUpdatedAt,
+                                            state: state,
+                                            stateLabel: label,
+                                            code: code,
+                                            tokPerSec: tok,
+                                            contextPct: ctx,
+                                            modelName: model,
+                                            workspaceName: ws,
+                                            title: summaryTitle,
+                                            isSubagent: isSubagent,
+                                            agentName: agentName
+                                        )
                                     )
-                                )
+                                }
                             }
+                        } else {
+                            label = "状态未知"
+                            code = "unknown"
                         }
                     }
                 }
@@ -1794,6 +1874,9 @@ final class NotchStore: ObservableObject {
 
     private struct CachedIdleSummary {
         let updatedAt: String
+        let state: NotchSnapshot.RunState
+        let stateLabel: String
+        let code: String
         let tokPerSec: Double?
         let contextPct: Double?
         let modelName: String

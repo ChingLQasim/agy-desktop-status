@@ -151,14 +151,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var lockFD: Int32 = -1
     private func acquireSingleInstanceLock(lockPath: String) -> Bool {
-        let lockDir = URL(fileURLWithPath: lockPath).deletingLastPathComponent().path
-        try? FileManager.default.createDirectory(atPath: lockDir, withIntermediateDirectories: true)
-        let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
-        guard fd >= 0 else { return true }
-        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            close(fd)
-            return false
-        }
+        let fd = NotchSingleInstanceLock.acquire(lockPath: lockPath)
+        guard fd >= 0 else { return false }
         lockFD = fd
         return true
     }

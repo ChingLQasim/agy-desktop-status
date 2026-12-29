@@ -176,15 +176,25 @@ fn respond(req: *std.http.Server.Request, body: []const u8, status: std.http.Sta
         .{ .name = "Content-Type", .value = content_type }, .{ .name = "Cache-Control", .value = "no-store" }, .{ .name = "X-Content-Type-Options", .value = "nosniff" },
     } });
 }
-fn authorize(a: A, req: *std.http.Server.Request, target: []const u8, token: ?[]const u8) !bool {
-    const expected = token orelse return true;
-    if (expected.len == 0) return true;
-    var supplied: ?[]const u8 = try parameter(a, target, "token");
+fn constantTimeEql(left: []const u8, right: []const u8) bool {
+    if (left.len != right.len) return false;
+    var diff: u8 = 0;
+    for (left, right) |l, r| diff |= l ^ r;
+    return diff == 0;
+}
+fn authorizeHeader(expected: ?[]const u8, header_token: ?[]const u8) bool {
+    const exp = expected orelse return true;
+    if (exp.len == 0) return true;
+    const supplied = header_token orelse return false;
+    return constantTimeEql(exp, supplied);
+}
+fn authorize(req: *std.http.Server.Request, token: ?[]const u8) bool {
+    var supplied: ?[]const u8 = null;
     var headers = req.iterateHeaders();
     while (headers.next()) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "x-sidecar-token")) supplied = h.value;
     }
-    return supplied != null and c.eq(expected, supplied.?);
+    return authorizeHeader(token, supplied);
 }
 fn saveSettings(a: A, cfg: telemetry.Config, body: []const u8) !V {
     const patch = try c.parse(a, body);
@@ -276,8 +286,7 @@ fn handle(a: A, req: *std.http.Server.Request, rt: *telemetry.Runtime, cfg: tele
     const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
     if (c.eq(path, "/api/settings")) {
         if (req.head.method != .POST) return respond(req, "{\"error\":\"method not allowed\"}", .method_not_allowed, "application/json");
-        const ok = authorize(a, req, target, token) catch return respond(req, "{\"error\":\"invalid query\"}", .bad_request, "application/json");
-        if (!ok) return respond(req, "{\"error\":\"unauthorized\"}", .unauthorized, "application/json");
+        if (!authorize(req, token)) return respond(req, "{\"error\":\"unauthorized\"}", .unauthorized, "application/json");
         const reader = req.reader() catch return respond(req, "{\"error\":\"invalid body\"}", .bad_request, "application/json");
         const body = reader.readAllAlloc(a, 16 * 1024) catch return respond(req, "{\"error\":\"invalid body\"}", .bad_request, "application/json");
         const updated = saveSettings(a, cfg, body) catch return respond(req, "{\"error\":\"failed to save settings\"}", .bad_request, "application/json");
@@ -291,8 +300,7 @@ fn handle(a: A, req: *std.http.Server.Request, rt: *telemetry.Runtime, cfg: tele
     }
     if (c.eq(path, "/preload.js")) return respond(req, bridge, .ok, "application/javascript; charset=utf-8");
     if (!c.eq(path, "/api/status")) return respond(req, "{\"error\":\"not found\"}", .not_found, "application/json");
-    const ok = authorize(a, req, target, token) catch return respond(req, "{\"error\":\"invalid query\"}", .bad_request, "application/json");
-    if (!ok) return respond(req, "{\"error\":\"unauthorized\"}", .unauthorized, "application/json");
+    if (!authorize(req, token)) return respond(req, "{\"error\":\"unauthorized\"}", .unauthorized, "application/json");
     const id = (parameter(a, target, "conversationId") catch return respond(req, "{\"error\":\"invalid query\"}", .bad_request, "application/json")) orelse "auto";
     const value = telemetry.snapshot(a, rt, cfg, id) catch return respond(req, "{\"error\":\"telemetry unavailable\"}", .internal_server_error, "application/json");
     return respond(req, try c.json(a, value), .ok, "application/json; charset=utf-8");
@@ -307,6 +315,25 @@ fn socketTimeout(stream: std.net.Stream) void {
         std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
         std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
     }
+}
+const AcceptAction = union(enum) {
+    retry: struct {
+        sleep_ns: u64,
+        count_failure: bool,
+    },
+    fatal,
+};
+fn acceptBackoff(err: anyerror, consecutive_failures: u32) AcceptAction {
+    return switch (err) {
+        error.ConnectionAborted, error.ConnectionResetByPeer, error.WouldBlock => .{ .retry = .{ .sleep_ns = 0, .count_failure = false } },
+        error.SocketNotListening, error.OperationNotSupported => .fatal,
+        else => blk: {
+            if (consecutive_failures >= 12) break :blk .fatal;
+            const shift: u6 = @intCast(@min(consecutive_failures, 7));
+            const ms: u64 = @min(@as(u64, 1000), @as(u64, 10) << shift);
+            break :blk .{ .retry = .{ .sleep_ns = ms * std.time.ns_per_ms, .count_failure = true } };
+        },
+    };
 }
 fn serve(a: A, cfg: telemetry.Config, port_arg: ?u16) !void {
     if (builtin.os.tag != .windows) {
@@ -326,8 +353,19 @@ fn serve(a: A, cfg: telemetry.Config, port_arg: ?u16) !void {
     var runtime: telemetry.Runtime = .{};
     defer runtime.deinit();
     std.debug.print("AGY Status listening on 127.0.0.1:{d}\n", .{server.listen_address.getPort()});
+    var accept_failures: u32 = 0;
     while (true) {
-        const conn = server.accept() catch continue;
+        const conn = server.accept() catch |err| {
+            switch (acceptBackoff(err, accept_failures)) {
+                .fatal => return err,
+                .retry => |r| {
+                    if (r.count_failure) accept_failures +|= 1;
+                    if (r.sleep_ns > 0) std.Thread.sleep(r.sleep_ns);
+                    continue;
+                },
+            }
+        };
+        accept_failures = 0;
         defer conn.stream.close();
         socketTimeout(conn.stream);
         var buffer: [16384]u8 = undefined;
@@ -378,6 +416,26 @@ fn jsonLines(cfg: telemetry.Config) !void {
         try std.io.getStdOut().writeAll("\n");
     }
 }
+fn tryAcquireNotchSpawnLock(spawn_lock_path: []const u8) ?std.fs.File {
+    const file = std.fs.cwd().createFile(spawn_lock_path, .{
+        .read = true,
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }) catch return null;
+    return file;
+}
+fn isNotchLockHeld(lock_path: []const u8) bool {
+    const lf = std.fs.cwd().createFile(lock_path, .{ .read = true, .truncate = false }) catch return true;
+    defer lf.close();
+    const locked = std.posix.flock(lf.handle, std.posix.LOCK.EX | std.posix.LOCK.NB);
+    if (locked) |_| {
+        _ = std.posix.flock(lf.handle, std.posix.LOCK.UN) catch {};
+        return false;
+    } else |_| {
+        return true;
+    }
+}
 fn ensureMacOsNotchRunning(a: A, cfg: telemetry.Config, cli: bool) void {
     if (comptime builtin.os.tag != .macos) return;
     if (c.env(a, "AGY_NO_NOTCH") != null) return;
@@ -390,19 +448,12 @@ fn ensureMacOsNotchRunning(a: A, cfg: telemetry.Config, cli: bool) void {
 
     const lock_dir = std.fs.path.dirname(cfg.settings) orelse cfg.data;
     std.fs.cwd().makePath(lock_dir) catch {};
+    const spawn_lock_path = c.join(a, &.{ lock_dir, "agy-notch.spawn.lock" }) catch return;
+    const spawn_lock = tryAcquireNotchSpawnLock(spawn_lock_path) orelse return;
+    defer spawn_lock.close();
+
     const lock_path = c.join(a, &.{ lock_dir, "agy-notch.lock" }) catch return;
-    const lock_file = std.fs.cwd().createFile(lock_path, .{ .read = true, .truncate = false }) catch null;
-    if (lock_file) |lf| {
-        const locked = std.posix.flock(lf.handle, std.posix.LOCK.EX | std.posix.LOCK.NB);
-        if (locked) |_| {
-            // Lock succeeded => agy-notch is not running yet; release before spawning.
-            _ = std.posix.flock(lf.handle, std.posix.LOCK.UN) catch {};
-            lf.close();
-        } else |_| {
-            lf.close();
-            return;
-        }
-    }
+    if (isNotchLockHeld(lock_path)) return;
 
     var args = std.ArrayList([]const u8).init(a);
     args.appendSlice(&.{ notch_bin, "--backend", self_exe, "--data-dir", cfg.data, "--desktop-root", cfg.root, "--lock-file", lock_path }) catch return;
@@ -415,7 +466,15 @@ fn ensureMacOsNotchRunning(a: A, cfg: telemetry.Config, cli: bool) void {
     child.stdin_behavior = .Ignore;
     child.stdout_behavior = .Ignore;
     child.stderr_behavior = .Ignore;
-    _ = child.spawn() catch {};
+    child.spawn() catch return;
+
+    // Hold spawn.lock briefly until agy-notch acquires agy-notch.lock (or 150ms passes),
+    // closing the check-then-act window between concurrent hook callers.
+    var attempt: usize = 0;
+    while (attempt < 10) : (attempt += 1) {
+        if (isNotchLockHeld(lock_path)) break;
+        std.Thread.sleep(15 * std.time.ns_per_ms);
+    }
 }
 
 pub fn main() !void {
@@ -514,4 +573,104 @@ pub fn main() !void {
             try std.io.getStdOut().writeAll("\n");
         },
     }
+}
+
+test "acceptBackoff handles transient, resource, and fatal errors" {
+    const transient = acceptBackoff(error.ConnectionAborted, 3);
+    try std.testing.expect(transient == .retry);
+    try std.testing.expectEqual(@as(u64, 0), transient.retry.sleep_ns);
+    try std.testing.expect(!transient.retry.count_failure);
+
+    const reset_err = acceptBackoff(error.ConnectionResetByPeer, 2);
+    try std.testing.expect(reset_err == .retry);
+    try std.testing.expectEqual(@as(u64, 0), reset_err.retry.sleep_ns);
+    try std.testing.expect(!reset_err.retry.count_failure);
+
+    const would_block = acceptBackoff(error.WouldBlock, 1);
+    try std.testing.expect(would_block == .retry);
+    try std.testing.expectEqual(@as(u64, 0), would_block.retry.sleep_ns);
+    try std.testing.expect(!would_block.retry.count_failure);
+
+    const q0 = acceptBackoff(error.ProcessFdQuotaExceeded, 0);
+    try std.testing.expect(q0 == .retry);
+    try std.testing.expectEqual(@as(u64, 10 * std.time.ns_per_ms), q0.retry.sleep_ns);
+    try std.testing.expect(q0.retry.count_failure);
+
+    const q1 = acceptBackoff(error.ProcessFdQuotaExceeded, 1);
+    try std.testing.expect(q1 == .retry);
+    try std.testing.expectEqual(@as(u64, 20 * std.time.ns_per_ms), q1.retry.sleep_ns);
+
+    const q2 = acceptBackoff(error.SystemResources, 2);
+    try std.testing.expect(q2 == .retry);
+    try std.testing.expectEqual(@as(u64, 40 * std.time.ns_per_ms), q2.retry.sleep_ns);
+
+    const capped = acceptBackoff(error.SystemResources, 10);
+    try std.testing.expect(capped == .retry);
+    try std.testing.expectEqual(@as(u64, 1000 * std.time.ns_per_ms), capped.retry.sleep_ns);
+
+    try std.testing.expect(acceptBackoff(error.ProcessFdQuotaExceeded, 12) == .fatal);
+    try std.testing.expect(acceptBackoff(error.SocketNotListening, 0) == .fatal);
+    try std.testing.expect(acceptBackoff(error.OperationNotSupported, 0) == .fatal);
+}
+
+test "percentDecode and parameter reject malformed escape sequences" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectError(error.InvalidCharacter, percentDecode(a, "%zz"));
+    try std.testing.expectError(error.InvalidQuery, percentDecode(a, "abc%4"));
+    try std.testing.expectError(error.InvalidQuery, percentDecode(a, "%"));
+    try std.testing.expectEqualStrings("hello world/1", try percentDecode(a, "hello+world%2F1"));
+    try std.testing.expectError(error.InvalidCharacter, parameter(a, "/api/status?conversationId=%zz", "conversationId"));
+    try std.testing.expectError(error.InvalidQuery, parameter(a, "/api/status?conversationId=ab%4", "conversationId"));
+}
+
+test "constantTimeEql and authorizeHeader enforce header-only constant-time token auth" {
+    try std.testing.expect(constantTimeEql("abc", "abc"));
+    try std.testing.expect(!constantTimeEql("abc", "abd"));
+    try std.testing.expect(!constantTimeEql("abc", "ab"));
+    try std.testing.expect(constantTimeEql("", ""));
+
+    try std.testing.expect(authorizeHeader(null, null));
+    try std.testing.expect(authorizeHeader("", null));
+    try std.testing.expect(!authorizeHeader("secret-token", null));
+    try std.testing.expect(!authorizeHeader("secret-token", "wrong-token"));
+    try std.testing.expect(authorizeHeader("secret-token", "secret-token"));
+}
+
+test "notch spawn lock coordinates concurrent callers and detects held instance lock" {
+    if (comptime builtin.os.tag == .windows) return;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    const spawn_lock_path = try c.join(a, &.{ root, "agy-notch.spawn.lock" });
+    const instance_lock_path = try c.join(a, &.{ root, "agy-notch.lock" });
+
+    // Spawn lock allows only one concurrent holder.
+    const sl1 = tryAcquireNotchSpawnLock(spawn_lock_path);
+    try std.testing.expect(sl1 != null);
+    try std.testing.expect(tryAcquireNotchSpawnLock(spawn_lock_path) == null);
+    sl1.?.close();
+
+    // After release, spawn lock can be acquired again.
+    const sl2 = tryAcquireNotchSpawnLock(spawn_lock_path);
+    try std.testing.expect(sl2 != null);
+    sl2.?.close();
+
+    // Instance lock probe detects unlocked vs held state (fail-closed on open failure).
+    try std.testing.expect(!isNotchLockHeld(instance_lock_path));
+    const inst = try std.fs.cwd().createFile(instance_lock_path, .{ .read = true, .truncate = false });
+    defer inst.close();
+    try std.posix.flock(inst.handle, std.posix.LOCK.EX | std.posix.LOCK.NB);
+    try std.testing.expect(isNotchLockHeld(instance_lock_path));
+
+    // Unopenable path (directory or child under regular file) fails-closed (returns true / skips spawn).
+    const bad_spawn = try c.join(a, &.{ instance_lock_path, "nested.spawn.lock" });
+    try std.testing.expect(tryAcquireNotchSpawnLock(bad_spawn) == null);
+    const bad_instance = try c.join(a, &.{ instance_lock_path, "nested.lock" });
+    try std.testing.expect(isNotchLockHeld(bad_instance));
 }

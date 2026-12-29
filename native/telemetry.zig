@@ -224,6 +224,18 @@ const Transcript = struct {
         }
         return null;
     }
+    fn modelForStep(self: *const Transcript, step_idx: i64) ?[]const u8 {
+        var i = self.point_count;
+        while (i > 0) {
+            i -= 1;
+            const point = self.points[i];
+            if (point.compact) continue;
+            if (point.idx) |idx| {
+                if (idx == step_idx) return if (point.model.len > 0) point.model else null;
+            }
+        }
+        return null;
+    }
     fn recordPrefixBytes(self: *Transcript, data: []const u8) !void {
         var pos: usize = 0;
         while (pos < data.len) {
@@ -535,7 +547,103 @@ fn classifySqliteErr(db: ?*anyopaque, lock_error: *bool, query_error: *bool) voi
         query_error.* = true;
     }
 }
+const max_full_gen_rows: usize = 512;
+const max_summary_gen_rows: usize = 40;
+
+fn foldGenSpeed(a: A, map: *std.StringArrayHashMap(Speed), rec: Gen) !void {
+    if (rec.model.len > 0 and rec.speed != null and (rec.output orelse 0) > 0) {
+        const key = c.modelKey(rec.model);
+        const entry = try map.getOrPut(key);
+        if (!entry.found_existing) {
+            entry.key_ptr.* = try a.dupe(u8, key);
+            entry.value_ptr.* = .{};
+        }
+        entry.value_ptr.tokens += @floatFromInt(rec.output.?);
+        entry.value_ptr.seconds += @as(f64, @floatFromInt(rec.output.?)) / rec.speed.?;
+        entry.value_ptr.samples += 1;
+    }
+}
+
+const GenCache = struct {
+    arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.c_allocator),
+    sealed_speeds: std.StringArrayHashMap(Speed) = std.StringArrayHashMap(Speed).init(std.heap.c_allocator),
+    sealed_history: [11]Gen = undefined,
+    sealed_history_count: usize = 0,
+    head: ?Gen = null,
+    head_model_buf: [128]u8 = undefined,
+    head_model_len: usize = 0,
+    valid: bool = false,
+    has_head: bool = false,
+    summary_only: bool = false,
+    inode: std.fs.File.INode = 0,
+    row_count: i64 = 0,
+    latest_idx: i64 = 0,
+    latest_hash: u64 = 0,
+    full_scans: u64 = 0,
+    last_rows_scanned: u64 = 0,
+
+    fn init() GenCache {
+        return .{};
+    }
+    fn deinit(self: *GenCache) void {
+        self.sealed_speeds.deinit();
+        self.arena.deinit();
+    }
+    fn reset(self: *GenCache) void {
+        self.sealed_speeds.clearRetainingCapacity();
+        _ = self.arena.reset(.free_all);
+        self.sealed_history_count = 0;
+        self.head = null;
+        self.head_model_len = 0;
+        self.valid = false;
+        self.has_head = false;
+        self.summary_only = false;
+        self.inode = 0;
+        self.row_count = 0;
+        self.latest_idx = 0;
+        self.latest_hash = 0;
+    }
+    fn setHead(self: *GenCache, rec: Gen) void {
+        var copy = rec;
+        const len = @min(rec.model.len, self.head_model_buf.len);
+        if (len > 0) @memcpy(self.head_model_buf[0..len], rec.model[0..len]);
+        self.head_model_len = len;
+        copy.model = "";
+        self.head = copy;
+        self.has_head = true;
+    }
+    fn materialize(self: *const GenCache, a: A, out: *DbResult) !void {
+        out.count = 0;
+        out.latest = null;
+        out.speeds.clearRetainingCapacity();
+        var it = self.sealed_speeds.iterator();
+        while (it.next()) |entry| {
+            const key = try a.dupe(u8, entry.key_ptr.*);
+            try out.speeds.put(key, entry.value_ptr.*);
+        }
+        if (self.head) |h| {
+            var copy = h;
+            copy.model = try a.dupe(u8, self.head_model_buf[0..self.head_model_len]);
+            out.history[0] = copy;
+            out.count = 1;
+            out.latest = copy;
+            try foldGenSpeed(a, &out.speeds, copy);
+        }
+        const take = @min(self.sealed_history_count, out.history.len - out.count);
+        for (self.sealed_history[0..take]) |rec| {
+            var copy = rec;
+            copy.model = try a.dupe(u8, rec.model);
+            out.history[out.count] = copy;
+            out.count += 1;
+            if (out.latest == null) out.latest = copy;
+        }
+    }
+};
+
 fn readDb(a: A, path: []const u8, summary_only: bool) !DbResult {
+    return readDbWithCache(a, path, summary_only, null, 0);
+}
+fn readDbWithCache(a: A, path: []const u8, summary_only: bool, gen_cache_opt: ?*GenCache, db_inode: std.fs.File.INode) !DbResult {
     var out = DbResult.init(a);
     if (!c.sig(path).exists) {
         out.state = .missing;
@@ -575,44 +683,213 @@ fn readDb(a: A, path: []const u8, summary_only: bool) !DbResult {
         classifySqliteErr(db, &lock_error, &query_error);
     }
     if (has_gen_table) {
-        if (Query.init(a, db, if (summary_only) "SELECT idx,data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx DESC LIMIT 40" else "SELECT idx,data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx DESC")) |q| {
-            defer q.deinit();
-            var gen_rows: usize = 0;
-            var gen_parsed: usize = 0;
-            while (true) {
-                const has_row = q.next() catch {
+        const limit: usize = if (summary_only) max_summary_gen_rows else max_full_gen_rows;
+        if (gen_cache_opt) |gc| {
+            var probed = false;
+            var row_count: i64 = 0;
+            var has_latest_row = false;
+            var latest_idx: i64 = 0;
+            var latest_blob: []const u8 = "";
+            var probe_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+            defer probe_arena.deinit();
+            const pa = probe_arena.allocator();
+
+            if (Query.init(a, db, "SELECT COUNT(*) FROM gen_metadata WHERE data IS NOT NULL")) |cq| {
+                defer cq.deinit();
+                if (cq.next() catch blk: {
                     classifySqliteErr(db, &lock_error, &query_error);
-                    break;
-                };
-                if (!has_row) break;
-                gen_rows += 1;
-                var rec = generation(q.integer(0) orelse continue, q.blob(1), out.latest == null) orelse continue;
-                gen_parsed += 1;
-                if (out.count < 12) {
-                    rec.model = try a.dupe(u8, rec.model);
-                    out.history[out.count] = rec;
-                    out.count += 1;
-                    if (out.latest == null) out.latest = rec;
+                    break :blk false;
+                }) {
+                    row_count = cq.integer(0) orelse 0;
+                    probed = true;
                 }
-                if (rec.model.len > 0 and rec.speed != null and (rec.output orelse 0) > 0) {
-                    const key = c.modelKey(rec.model);
-                    const entry = try out.speeds.getOrPut(key);
-                    if (!entry.found_existing) {
-                        entry.key_ptr.* = try a.dupe(u8, key);
-                        entry.value_ptr.* = .{};
+            } else |_| {
+                classifySqliteErr(db, &lock_error, &query_error);
+            }
+
+            if (probed and row_count > 0) {
+                if (Query.init(a, db, "SELECT idx,data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx DESC LIMIT 1")) |lq| {
+                    defer lq.deinit();
+                    if (lq.next() catch blk: {
+                        classifySqliteErr(db, &lock_error, &query_error);
+                        break :blk false;
+                    }) {
+                        if (lq.integer(0)) |lidx| {
+                            latest_idx = lidx;
+                            latest_blob = try pa.dupe(u8, lq.blob(1));
+                            has_latest_row = true;
+                        }
                     }
-                    entry.value_ptr.tokens += @floatFromInt(rec.output.?);
-                    entry.value_ptr.seconds += @as(f64, @floatFromInt(rec.output.?)) / rec.speed.?;
-                    entry.value_ptr.samples += 1;
+                } else |_| {
+                    classifySqliteErr(db, &lock_error, &query_error);
                 }
             }
-            // Rows that exist but cannot be decoded are damage, not an empty
-            // conversation: reporting `empty` would hide a broken database.
-            // Partially readable history stays usable, only a fully undecodable
-            // table is called corrupt.
-            if (gen_rows > 0 and gen_parsed == 0) corrupt_rows = true;
-        } else |_| {
-            classifySqliteErr(db, &lock_error, &query_error);
+
+            if (probed and !lock_error and !query_error) {
+                if (row_count == 0 or !has_latest_row) {
+                    gc.reset();
+                    gc.valid = true;
+                    gc.summary_only = summary_only;
+                    gc.inode = db_inode;
+                    gc.row_count = 0;
+                    gc.last_rows_scanned = 0;
+                } else {
+                    const latest_hash = std.hash.Wyhash.hash(0, latest_blob);
+                    const same_shape = gc.valid and gc.summary_only == summary_only and gc.inode == db_inode;
+                    var handled = false;
+
+                    // Case 1: exact hit (no gen_metadata changes).
+                    if (same_shape and gc.row_count == row_count and gc.latest_idx == latest_idx and gc.latest_hash == latest_hash) {
+                        gc.last_rows_scanned = 0;
+                        try gc.materialize(a, &out);
+                        handled = true;
+                    }
+                    // Case 2: in-place update of latest row only.
+                    else if (same_shape and gc.has_head and gc.row_count == row_count and gc.latest_idx == latest_idx) {
+                        if (generation(latest_idx, latest_blob, true)) |rec| {
+                            gc.setHead(rec);
+                            gc.latest_hash = latest_hash;
+                            gc.last_rows_scanned = 1;
+                            try gc.materialize(a, &out);
+                            handled = true;
+                        }
+                    }
+                    // Case 3: monotonic append in full mode.
+                    else if (same_shape and !summary_only and !gc.summary_only and gc.has_head and row_count > gc.row_count and latest_idx > gc.latest_idx) {
+                        const inc_sql = try c.fmt(pa, "SELECT idx,data FROM gen_metadata WHERE data IS NOT NULL AND idx >= {d} ORDER BY idx DESC LIMIT {d}", .{ gc.latest_idx, max_full_gen_rows });
+                        if (Query.init(pa, db, inc_sql)) |iq| {
+                            defer iq.deinit();
+                            var raw_rows: usize = 0;
+                            var saw_prev_latest = false;
+                            var oldest_idx: i64 = latest_idx;
+                            var parsed_rows = std.ArrayList(Gen).init(pa);
+                            while (true) {
+                                const has_row = iq.next() catch {
+                                    classifySqliteErr(db, &lock_error, &query_error);
+                                    break;
+                                };
+                                if (!has_row) break;
+                                raw_rows += 1;
+                                const ridx = iq.integer(0) orelse continue;
+                                oldest_idx = ridx;
+                                if (ridx == gc.latest_idx) saw_prev_latest = true;
+                                if (generation(ridx, iq.blob(1), parsed_rows.items.len == 0)) |parsed| {
+                                    var p = parsed;
+                                    p.model = try pa.dupe(u8, parsed.model);
+                                    try parsed_rows.append(p);
+                                }
+                            }
+                            if (!lock_error and !query_error and saw_prev_latest and (raw_rows < max_full_gen_rows or oldest_idx == gc.latest_idx) and parsed_rows.items.len > 0) {
+                                const new_head = parsed_rows.items[0];
+                                const tail = parsed_rows.items[1..];
+                                // Fold newly sealed rows (previous head + any intermediate rows) oldest-first.
+                                var ti = tail.len;
+                                while (ti > 0) : (ti -= 1) {
+                                    var sealed_rec = tail[ti - 1];
+                                    sealed_rec.model = try gc.arena.allocator().dupe(u8, sealed_rec.model);
+                                    try foldGenSpeed(gc.arena.allocator(), &gc.sealed_speeds, sealed_rec);
+                                    // Prepend into sealed_history[0..11] keeping newest first.
+                                    if (gc.sealed_history_count < gc.sealed_history.len) {
+                                        std.mem.copyBackwards(Gen, gc.sealed_history[1 .. gc.sealed_history_count + 1], gc.sealed_history[0..gc.sealed_history_count]);
+                                        gc.sealed_history[0] = sealed_rec;
+                                        gc.sealed_history_count += 1;
+                                    } else {
+                                        std.mem.copyBackwards(Gen, gc.sealed_history[1..gc.sealed_history.len], gc.sealed_history[0 .. gc.sealed_history.len - 1]);
+                                        gc.sealed_history[0] = sealed_rec;
+                                    }
+                                }
+                                gc.setHead(new_head);
+                                gc.row_count = row_count;
+                                gc.latest_idx = latest_idx;
+                                gc.latest_hash = latest_hash;
+                                gc.last_rows_scanned = raw_rows;
+                                try gc.materialize(a, &out);
+                                handled = true;
+                            }
+                        } else |_| {
+                            classifySqliteErr(db, &lock_error, &query_error);
+                        }
+                    }
+
+                    // Case 4: cold load or fallback bounded reload.
+                    if (!handled and !lock_error and !query_error) {
+                        gc.reset();
+                        gc.full_scans += 1;
+                        const cold_sql = try c.fmt(pa, "SELECT idx,data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx DESC LIMIT {d}", .{limit});
+                        if (Query.init(pa, db, cold_sql)) |q| {
+                            defer q.deinit();
+                            var gen_rows: usize = 0;
+                            var gen_parsed: usize = 0;
+                            while (true) {
+                                const has_row = q.next() catch {
+                                    classifySqliteErr(db, &lock_error, &query_error);
+                                    break;
+                                };
+                                if (!has_row) break;
+                                gen_rows += 1;
+                                var rec = generation(q.integer(0) orelse continue, q.blob(1), !gc.has_head) orelse continue;
+                                gen_parsed += 1;
+                                if (!gc.has_head) {
+                                    gc.setHead(rec);
+                                } else {
+                                    rec.model = try gc.arena.allocator().dupe(u8, rec.model);
+                                    if (gc.sealed_history_count < gc.sealed_history.len) {
+                                        gc.sealed_history[gc.sealed_history_count] = rec;
+                                        gc.sealed_history_count += 1;
+                                    }
+                                    try foldGenSpeed(gc.arena.allocator(), &gc.sealed_speeds, rec);
+                                }
+                            }
+                            gc.last_rows_scanned = gen_rows;
+                            if (gen_rows > 0 and gen_parsed == 0) {
+                                corrupt_rows = true;
+                                gc.valid = false;
+                            } else if (!lock_error and !query_error) {
+                                gc.valid = true;
+                                gc.summary_only = summary_only;
+                                gc.inode = db_inode;
+                                gc.row_count = row_count;
+                                gc.latest_idx = latest_idx;
+                                gc.latest_hash = latest_hash;
+                                try gc.materialize(a, &out);
+                            }
+                        } else |_| {
+                            classifySqliteErr(db, &lock_error, &query_error);
+                        }
+                    }
+                }
+            }
+        } else {
+            const sql = try c.fmt(a, "SELECT idx,data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx DESC LIMIT {d}", .{limit});
+            if (Query.init(a, db, sql)) |q| {
+                defer q.deinit();
+                var gen_rows: usize = 0;
+                var gen_parsed: usize = 0;
+                while (true) {
+                    const has_row = q.next() catch {
+                        classifySqliteErr(db, &lock_error, &query_error);
+                        break;
+                    };
+                    if (!has_row) break;
+                    gen_rows += 1;
+                    var rec = generation(q.integer(0) orelse continue, q.blob(1), out.latest == null) orelse continue;
+                    gen_parsed += 1;
+                    if (out.count < 12) {
+                        rec.model = try a.dupe(u8, rec.model);
+                        out.history[out.count] = rec;
+                        out.count += 1;
+                        if (out.latest == null) out.latest = rec;
+                    }
+                    try foldGenSpeed(a, &out.speeds, rec);
+                }
+                // Rows that exist but cannot be decoded are damage, not an empty
+                // conversation: reporting `empty` would hide a broken database.
+                // Partially readable history stays usable, only a fully undecodable
+                // table is called corrupt.
+                if (gen_rows > 0 and gen_parsed == 0) corrupt_rows = true;
+            } else |_| {
+                classifySqliteErr(db, &lock_error, &query_error);
+            }
         }
     }
     var metadata: ?[]const u8 = null;
@@ -810,6 +1087,7 @@ const LiveSlot = struct {
 
 const DbCacheSlot = struct {
     arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.c_allocator),
+    gen_cache: GenCache = GenCache.init(),
     id: [36]u8 = @splat(0),
     db_sig: c.Sig = .{},
     wal_sig: c.Sig = .{},
@@ -877,6 +1155,7 @@ pub const Runtime = struct {
             slot.transcript.deinit();
         }
         for (&self.db_cache) |*slot| {
+            slot.gen_cache.deinit();
             slot.arena.deinit();
         }
         self.summary_map.deinit();
@@ -1062,10 +1341,11 @@ pub const Runtime = struct {
 
         const chosen = match_idx orelse free_idx orelse oldest_idx;
         const slot = &self.db_cache[chosen];
+        if (!c.eq(&slot.id, id)) slot.gen_cache.reset();
         _ = slot.arena.reset(.free_all);
         slot.db = null;
         slot.id = @splat(0);
-        var result = try readDb(slot.arena.allocator(), path, self.summary_only);
+        var result = try readDbWithCache(slot.arena.allocator(), path, self.summary_only, &slot.gen_cache, sig.inode);
         const max_mtime_ns = @max(if (sig.exists) sig.mtime else 0, if (wal.exists) wal.mtime else 0);
         result.latest_mtime_sec = if (max_mtime_ns > 0) @as(f64, @floatFromInt(max_mtime_ns)) / 1e9 else null;
         if (id.len == 36) @memcpy(&slot.id, id);
@@ -1713,6 +1993,7 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
     var written: ?i64 = null;
     var output: ?i64 = if (db.latest) |r| r.output else null;
     var source: []const u8 = "none";
+    var usage_model: []const u8 = "";
     if (db.usage) |steps_usage| {
         if (steps_usage[0] != null or steps_usage[1] != null or steps_usage[3] != null) {
             var u = steps_usage;
@@ -1726,6 +2007,9 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
                         for (0..3) |k| {
                             if (u[k] == null) u[k] = logged[k];
                         }
+                    }
+                    if (tracker.modelForStep(idx)) |step_model| {
+                        usage_model = step_model;
                     }
                 }
             }
@@ -1742,6 +2026,7 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
                 cached = r.cached;
                 written = r.written;
                 source = "gen_metadata";
+                usage_model = r.model;
             }
         }
     }
@@ -1751,15 +2036,24 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
                 input = vals[0];
                 cached = vals[1];
                 source = "transcript";
+                usage_model = tracker.latest_model;
             }
             if (!db.readable and output == null) output = vals[2];
         }
     }
     const total: ?i64 = if (input != null or cached != null or written != null) (input orelse 0) +| (cached orelse 0) +| (written orelse 0) else null;
-    const context: ?i64 = if ((total orelse 0) > 0) total else if (db.latest) |r| r.est_context else null;
-    const lower = try std.ascii.allocLowerString(a, model);
-    const host_capacity: ?i64 = if (db.latest) |r| r.max_context else null;
-    const capacity: ?i64 = host_capacity orelse if (contains(lower, "gemini") or contains(lower, "hydrogen") or contains(lower, "argon") or contains(lower, "neon") or contains(lower, "carbon") or contains(lower, "helium") or contains(lower, "flash")) 1048576 else if (contains(lower, "claude") or contains(lower, "sonnet") or contains(lower, "opus") or contains(lower, "haiku")) (if (contains(lower, "1m")) @as(i64, 1000000) else @as(i64, 200000)) else null;
+    const has_total = (total orelse 0) > 0;
+    const host_model: []const u8 = if (db.latest) |r| r.model else "";
+    const ctx_model: []const u8 = if (has_total and usage_model.len > 0) usage_model else model;
+    const host_aligned = host_model.len == 0 or ctx_model.len == 0 or c.eq(c.modelKey(host_model), c.modelKey(ctx_model));
+    const host_est: ?i64 = if (host_aligned) (if (db.latest) |r| r.est_context else null) else null;
+    const context: ?i64 = if (has_total) total else host_est;
+    const context_source: []const u8 = if (has_total) source else if (host_est != null) "host_estimated" else "none";
+    const lower = try std.ascii.allocLowerString(a, ctx_model);
+    const host_capacity: ?i64 = if (host_aligned) (if (db.latest) |r| r.max_context else null) else null;
+    const heuristic_capacity: ?i64 = if (contains(lower, "gemini") or contains(lower, "hydrogen") or contains(lower, "argon") or contains(lower, "neon") or contains(lower, "carbon") or contains(lower, "helium") or contains(lower, "flash")) 1048576 else if (contains(lower, "claude") or contains(lower, "sonnet") or contains(lower, "opus") or contains(lower, "haiku")) (if (contains(lower, "1m")) @as(i64, 1000000) else @as(i64, 200000)) else null;
+    const capacity: ?i64 = host_capacity orelse heuristic_capacity;
+    const capacity_source: []const u8 = if (host_capacity != null) "host_metadata" else if (heuristic_capacity != null) "model_heuristic" else "none";
     const denom: f64 = @floatFromInt((input orelse 0) +| (cached orelse 0));
     const hit: ?f64 = if (input != null and cached != null and denom > 0 and ((written orelse 0) == 0 or cached.? > 0)) 100 * @as(f64, @floatFromInt(cached.?)) / denom else null;
     const target_model_key: []const u8 = if (model.len > 0) c.modelKey(model) else "";
@@ -1825,6 +2119,9 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
     try c.put(a, &out, "contextUsed", c.opt(context));
     try c.put(a, &out, "contextTotal", c.opt(capacity));
     try c.put(a, &out, "contextPct", c.rounded(if (context != null and capacity != null) @min(100, 100 * @as(f64, @floatFromInt(context.?)) / @as(f64, @floatFromInt(capacity.?))) else null, 10));
+    try c.put(a, &out, "contextSource", c.s(context_source));
+    try c.put(a, &out, "contextCapacitySource", c.s(capacity_source));
+    try c.put(a, &out, "dbUpdatedAt", try timeValue(a, db.latest_mtime_sec));
     try c.put(a, &out, "cacheHitPct", c.rounded(hit, 10));
     try c.put(a, &out, "cacheReadTokens", c.opt(cached));
     try c.put(a, &out, "cacheWriteTokens", c.opt(written));
@@ -2260,4 +2557,342 @@ test "recent retains older CASCADE_RUN_STATUS_RUNNING db alongside 16 newer idle
         }
     }
     try std.testing.expect(found_old);
+}
+
+fn buildTestGenBlob(
+    a: A,
+    model: []const u8,
+    input: ?u64,
+    cached: ?u64,
+    output: ?u64,
+    dur_sec: ?u64,
+    max_ctx: ?u64,
+    est_ctx: ?u64,
+) ![]u8 {
+    var chat = std.ArrayList(u8).init(a);
+    if (input != null or cached != null or output != null) {
+        var usage = std.ArrayList(u8).init(a);
+        if (input) |v| try appendTestVarintField(&usage, 2, v);
+        if (output) |v| try appendTestVarintField(&usage, 3, v);
+        if (cached) |v| try appendTestVarintField(&usage, 5, v);
+        try appendTestBytesField(&chat, 4, usage.items);
+    }
+    if (dur_sec) |d| {
+        var dur = std.ArrayList(u8).init(a);
+        try appendTestVarintField(&dur, 1, d);
+        try appendTestBytesField(&chat, 12, dur.items);
+    }
+    if (model.len > 0) try appendTestBytesField(&chat, 19, model);
+    if (max_ctx != null or est_ctx != null) {
+        var cwm = std.ArrayList(u8).init(a);
+        if (est_ctx) |v| try appendTestVarintField(&cwm, 1, v);
+        if (max_ctx) |v| try appendTestVarintField(&cwm, 4, v);
+        var start_meta = std.ArrayList(u8).init(a);
+        try appendTestBytesField(&start_meta, 10, cwm.items);
+        try appendTestBytesField(&chat, 9, start_meta.items);
+    }
+    var raw = std.ArrayList(u8).init(a);
+    try appendTestBytesField(&raw, 1, chat.items);
+    return raw.toOwnedSlice();
+}
+
+fn buildTestStepMetadata(a: A, input: u64, cached: u64, output: u64, written: u64) ![]u8 {
+    var usage = std.ArrayList(u8).init(a);
+    try appendTestVarintField(&usage, 2, input);
+    try appendTestVarintField(&usage, 3, output);
+    try appendTestVarintField(&usage, 4, written);
+    try appendTestVarintField(&usage, 5, cached);
+    var meta = std.ArrayList(u8).init(a);
+    try appendTestBytesField(&meta, 9, usage.items);
+    return meta.toOwnedSlice();
+}
+
+fn execBlobSql(a: A, db: ?*anyopaque, comptime fmt_str: []const u8, blob: []const u8, arg: i64) !void {
+    const hex = try std.fmt.allocPrint(a, "{s}", .{std.fmt.fmtSliceHexUpper(blob)});
+    const sql = try std.fmt.allocPrintZ(a, fmt_str, .{ arg, hex });
+    try execTestSql(db, sql);
+}
+
+fn execUpdateBlobSql(a: A, db: ?*anyopaque, comptime fmt_str: []const u8, blob: []const u8) !void {
+    const hex = try std.fmt.allocPrint(a, "{s}", .{std.fmt.fmtSliceHexUpper(blob)});
+    const sql = try std.fmt.allocPrintZ(a, fmt_str, .{hex});
+    try execTestSql(db, sql);
+}
+
+test "generation guards zero, negative, and missing contextWindowMetadata fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Zero values must decode as null.
+    const zero_raw = try buildTestGenBlob(a, "gemini-4-neon", null, null, null, null, 0, 0);
+    const zero_parsed = generation(1, zero_raw, true).?;
+    try std.testing.expectEqual(@as(?i64, null), zero_parsed.max_context);
+    try std.testing.expectEqual(@as(?i64, null), zero_parsed.est_context);
+
+    // Negative two's-complement varint must decode as null.
+    const neg_u64: u64 = @bitCast(@as(i64, -1));
+    const neg_raw = try buildTestGenBlob(a, "gemini-4-neon", null, null, null, null, neg_u64, neg_u64);
+    const neg_parsed = generation(2, neg_raw, true).?;
+    try std.testing.expectEqual(@as(?i64, null), neg_parsed.max_context);
+    try std.testing.expectEqual(@as(?i64, null), neg_parsed.est_context);
+
+    // Missing field 9 (chatStartMetadata) -> both null.
+    const no_meta_raw = try buildTestGenBlob(a, "gemini-4-neon", null, null, null, null, null, null);
+    const no_meta_parsed = generation(3, no_meta_raw, true).?;
+    try std.testing.expectEqual(@as(?i64, null), no_meta_parsed.max_context);
+    try std.testing.expectEqual(@as(?i64, null), no_meta_parsed.est_context);
+
+    // Missing field 10 inside chatStartMetadata -> both null.
+    var chat = std.ArrayList(u8).init(a);
+    try appendTestBytesField(&chat, 9, "");
+    try appendTestBytesField(&chat, 19, "gemini-4-neon");
+    var no_cwm_raw = std.ArrayList(u8).init(a);
+    try appendTestBytesField(&no_cwm_raw, 1, chat.items);
+    const no_cwm_parsed = generation(4, no_cwm_raw.items, true).?;
+    try std.testing.expectEqual(@as(?i64, null), no_cwm_parsed.max_context);
+    try std.testing.expectEqual(@as(?i64, null), no_cwm_parsed.est_context);
+
+    // Only field 4 present or only field 1 present.
+    const only_max = generation(5, try buildTestGenBlob(a, "gemini-4-neon", null, null, null, null, 512000, null), true).?;
+    try std.testing.expectEqual(@as(?i64, 512000), only_max.max_context);
+    try std.testing.expectEqual(@as(?i64, null), only_max.est_context);
+
+    const only_est = generation(6, try buildTestGenBlob(a, "gemini-4-neon", null, null, null, null, null, 12345), true).?;
+    try std.testing.expectEqual(@as(?i64, null), only_est.max_context);
+    try std.testing.expectEqual(@as(?i64, 12345), only_est.est_context);
+}
+
+test "snapshot reports context provenance and discards mismatched host metadata on model switch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    const conv_dir = try c.join(a, &.{ root, "conversations" });
+    const data_dir = try c.join(a, &.{ root, "plugin_data", "agy-desktop-status" });
+    try std.fs.cwd().makePath(conv_dir);
+    const cfg: Config = .{
+        .root = root,
+        .data = data_dir,
+        .quota = try c.join(a, &.{ data_dir, "quota.json" }),
+        .settings = try c.join(a, &.{ data_dir, "settings.json" }),
+    };
+    const now_iso = try c.iso(a, std.time.timestamp());
+
+    var runtime: Runtime = .{};
+    defer runtime.deinit();
+
+    // Case A: aligned neon steps usage + host max_context.
+    const id_a = "aaaaaaaa-1111-1111-1111-111111111111";
+    const db_a = try a.dupeZ(u8, try c.join(a, &.{ conv_dir, "aaaaaaaa-1111-1111-1111-111111111111.db" }));
+    {
+        const db = try openRwTestDb(db_a);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB, metadata BLOB);");
+        try execBlobSql(a, db, "INSERT INTO gen_metadata VALUES ({d}, X'{s}');", try buildTestGenBlob(a, "gemini-4-neon", 100, 100, 50, 2, 512000, 12345), 1);
+        try execBlobSql(a, db, "INSERT INTO steps VALUES ({d}, 3, 14, X'01', X'{s}');", try buildTestStepMetadata(a, 28026, 400000, 200, 0), 10);
+    }
+    try writeTestHooksJson(a, data_dir, id_a, "NO_TOOL_CALL", "", now_iso);
+    const snap_a = try snapshot(a, &runtime, cfg, id_a);
+    try std.testing.expectEqual(@as(i64, 428026), c.int(c.get(snap_a, "contextUsed")).?);
+    try std.testing.expectEqual(@as(i64, 512000), c.int(c.get(snap_a, "contextTotal")).?);
+    try std.testing.expectEqualStrings("steps", c.str(c.get(snap_a, "contextSource")));
+    try std.testing.expectEqualStrings("host_metadata", c.str(c.get(snap_a, "contextCapacitySource")));
+    try std.testing.expect(c.str(c.get(snap_a, "dbUpdatedAt")).len > 0);
+
+    // Case B: total == 0 falls back to host est_context.
+    const id_b = "bbbbbbbb-2222-2222-2222-222222222222";
+    const db_b = try a.dupeZ(u8, try c.join(a, &.{ conv_dir, "bbbbbbbb-2222-2222-2222-222222222222.db" }));
+    {
+        const db = try openRwTestDb(db_b);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB, metadata BLOB);");
+        try execBlobSql(a, db, "INSERT INTO gen_metadata VALUES ({d}, X'{s}');", try buildTestGenBlob(a, "gemini-4-neon", 0, 0, 50, 2, 512000, 428026), 1);
+    }
+    try writeTestHooksJson(a, data_dir, id_b, "NO_TOOL_CALL", "", now_iso);
+    const snap_b = try snapshot(a, &runtime, cfg, id_b);
+    try std.testing.expectEqual(@as(i64, 428026), c.int(c.get(snap_b, "contextUsed")).?);
+    try std.testing.expectEqual(@as(i64, 512000), c.int(c.get(snap_b, "contextTotal")).?);
+    try std.testing.expectEqualStrings("host_estimated", c.str(c.get(snap_b, "contextSource")));
+    try std.testing.expectEqualStrings("host_metadata", c.str(c.get(snap_b, "contextCapacitySource")));
+
+    // Case C: mid-session model switch mismatch (step 10 from neon, latest gen_metadata is claude-sonnet-4).
+    const id_c = "cccccccc-3333-3333-3333-333333333333";
+    const db_c = try a.dupeZ(u8, try c.join(a, &.{ conv_dir, "cccccccc-3333-3333-3333-333333333333.db" }));
+    {
+        const db = try openRwTestDb(db_c);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB, metadata BLOB);");
+        try execBlobSql(a, db, "INSERT INTO gen_metadata VALUES ({d}, X'{s}');", try buildTestGenBlob(a, "claude-sonnet-4", 0, 0, 50, 2, 200000, 50000), 11);
+        try execBlobSql(a, db, "INSERT INTO steps VALUES ({d}, 3, 14, X'01', X'{s}');", try buildTestStepMetadata(a, 100000, 200000, 200, 0), 10);
+    }
+    const log_dir_c = try c.join(a, &.{ root, "brain", id_c, ".system_generated", "logs" });
+    try std.fs.cwd().makePath(log_dir_c);
+    const log_c = try c.join(a, &.{ log_dir_c, "transcript.jsonl" });
+    try std.fs.cwd().writeFile(.{
+        .sub_path = log_c,
+        .data = "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":10,\"model\":\"gemini-4-neon\",\"input_tokens\":100000,\"cache_read_tokens\":200000,\"output_tokens\":200}\n",
+    });
+    try writeTestHooksJson(a, data_dir, id_c, "NO_TOOL_CALL", "", now_iso);
+    const snap_c = try snapshot(a, &runtime, cfg, id_c);
+    try std.testing.expectEqual(@as(i64, 300000), c.int(c.get(snap_c, "contextUsed")).?);
+    try std.testing.expectEqual(@as(i64, 1048576), c.int(c.get(snap_c, "contextTotal")).?);
+    try std.testing.expectEqualStrings("steps", c.str(c.get(snap_c, "contextSource")));
+    try std.testing.expectEqualStrings("model_heuristic", c.str(c.get(snap_c, "contextCapacitySource")));
+
+    // Case D: transcript usage model differs from latest gen_metadata model.
+    const id_d = "dddddddd-4444-4444-4444-444444444444";
+    const db_d = try a.dupeZ(u8, try c.join(a, &.{ conv_dir, "dddddddd-4444-4444-4444-444444444444.db" }));
+    {
+        const db = try openRwTestDb(db_d);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);");
+        try execBlobSql(a, db, "INSERT INTO gen_metadata VALUES ({d}, X'{s}');", try buildTestGenBlob(a, "gemini-4-neon", null, null, 50, 2, 512000, 99999), 1);
+    }
+    const log_dir_d = try c.join(a, &.{ root, "brain", id_d, ".system_generated", "logs" });
+    try std.fs.cwd().makePath(log_dir_d);
+    const log_d = try c.join(a, &.{ log_dir_d, "transcript.jsonl" });
+    try std.fs.cwd().writeFile(.{
+        .sub_path = log_d,
+        .data = "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":2,\"model\":\"claude-sonnet-4\",\"input_tokens\":40000,\"cache_read_tokens\":60000,\"output_tokens\":200}\n",
+    });
+    try writeTestHooksJson(a, data_dir, id_d, "NO_TOOL_CALL", "", now_iso);
+    const snap_d = try snapshot(a, &runtime, cfg, id_d);
+    try std.testing.expectEqual(@as(i64, 100000), c.int(c.get(snap_d, "contextUsed")).?);
+    try std.testing.expectEqual(@as(i64, 200000), c.int(c.get(snap_d, "contextTotal")).?);
+    try std.testing.expectEqualStrings("transcript", c.str(c.get(snap_d, "contextSource")));
+    try std.testing.expectEqualStrings("model_heuristic", c.str(c.get(snap_d, "contextCapacitySource")));
+}
+
+test "Runtime.database bounds gen_metadata scan to 512 rows and updates incrementally" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    const db_id = "eeeeeeee-5555-5555-5555-555555555555";
+    const db_path = try a.dupeZ(u8, try c.join(a, &.{ root, "gen-cache.db" }));
+    const row_blob = try buildTestGenBlob(a, "gemini-4-neon", 100, 100, 100, 2, 512000, 20000);
+    const row_hex = try std.fmt.allocPrint(a, "{s}", .{std.fmt.fmtSliceHexUpper(row_blob)});
+
+    {
+        const db = try openRwTestDb(db_path);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB);");
+        try execTestSql(db, "BEGIN;");
+        var idx: i64 = 1;
+        while (idx <= 600) : (idx += 1) {
+            const sql = try std.fmt.allocPrintZ(a, "INSERT INTO gen_metadata VALUES ({d}, X'{s}');", .{ idx, row_hex });
+            try execTestSql(db, sql);
+        }
+        // Mark live so Runtime.database() re-runs readDb on every poll.
+        try execTestSql(db, "INSERT INTO steps VALUES (1, 1, 21, X'01');");
+        try execTestSql(db, "COMMIT;");
+    }
+
+    var runtime: Runtime = .{ .summary_only = false };
+    defer runtime.deinit();
+
+    // 1. Cold load: bounded to 512 rows.
+    const r1 = try runtime.database(db_id, db_path, a);
+    try std.testing.expectEqual(@as(usize, 12), r1.count);
+    try std.testing.expectEqual(@as(i64, 512), r1.speeds.get("gemini-4-neon").?.samples);
+    const slot = &runtime.db_cache[0];
+    try std.testing.expectEqual(@as(u64, 1), slot.gen_cache.full_scans);
+    try std.testing.expectEqual(@as(u64, 512), slot.gen_cache.last_rows_scanned);
+
+    // 2. Live poll with unchanged gen_metadata: 0 rows re-parsed.
+    const r2 = try runtime.database(db_id, db_path, a);
+    try std.testing.expectEqual(@as(u64, 0), slot.gen_cache.last_rows_scanned);
+    try std.testing.expectEqual(@as(i64, 512), r2.speeds.get("gemini-4-neon").?.samples);
+
+    // 3. In-place UPDATE to latest row: 1 row re-parsed, no double count.
+    {
+        const db = try openRwTestDb(db_path);
+        defer _ = sqlite3_close(db);
+        const upd_blob = try buildTestGenBlob(a, "gemini-4-neon", 100, 100, 400, 2, 512000, 20000);
+        try execUpdateBlobSql(a, db, "UPDATE gen_metadata SET data = X'{s}' WHERE idx = 600;", upd_blob);
+    }
+    const r3 = try runtime.database(db_id, db_path, a);
+    try std.testing.expectEqual(@as(u64, 1), slot.gen_cache.last_rows_scanned);
+    try std.testing.expectEqual(@as(?i64, 400), r3.latest.?.output);
+    try std.testing.expectEqual(@as(i64, 512), r3.speeds.get("gemini-4-neon").?.samples);
+    try std.testing.expectApproxEqAbs(@as(f64, 51100 + 400), r3.speeds.get("gemini-4-neon").?.tokens, 0.001);
+
+    // 4. INSERT 1 new row: scans idx >= 600 (2 rows), folds previous head into sealed_speeds.
+    {
+        const db = try openRwTestDb(db_path);
+        defer _ = sqlite3_close(db);
+        const ins_blob = try buildTestGenBlob(a, "gemini-4-neon", 100, 100, 250, 2, 512000, 20000);
+        try execBlobSql(a, db, "INSERT INTO gen_metadata VALUES ({d}, X'{s}');", ins_blob, 601);
+    }
+    const r4 = try runtime.database(db_id, db_path, a);
+    try std.testing.expectEqual(@as(u64, 2), slot.gen_cache.last_rows_scanned);
+    try std.testing.expectEqual(@as(i64, 601), r4.latest.?.idx);
+    try std.testing.expectEqual(@as(?i64, 250), r4.latest.?.output);
+    try std.testing.expectEqual(@as(i64, 600), r4.history[1].idx);
+    try std.testing.expectEqual(@as(i64, 513), r4.speeds.get("gemini-4-neon").?.samples);
+    try std.testing.expectApproxEqAbs(@as(f64, 51100 + 400 + 250), r4.speeds.get("gemini-4-neon").?.tokens, 0.001);
+
+    // 5. DELETE rows (count shrinks): triggers clean bounded reload.
+    {
+        const db = try openRwTestDb(db_path);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "DELETE FROM gen_metadata WHERE idx > 10;");
+    }
+    const r5 = try runtime.database(db_id, db_path, a);
+    try std.testing.expectEqual(@as(u64, 2), slot.gen_cache.full_scans);
+    try std.testing.expectEqual(@as(i64, 10), r5.speeds.get("gemini-4-neon").?.samples);
+}
+
+test "probeRunState standalone cases for waiting_approval, running, idle, and open_db=false" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    const now: f64 = @floatFromInt(std.time.timestamp());
+    const now_iso = try c.iso(a, std.time.timestamp());
+
+    // Stop meta making stopped_clean_candidate = true.
+    var stop_meta = c.object(a);
+    try c.put(a, &stop_meta, "lastEvent", c.s("Stop"));
+    try c.put(a, &stop_meta, "updatedAt", c.s(now_iso));
+
+    // status == 9 beyond LIMIT 8 still returns waiting_approval over stopped_clean_candidate.
+    const approve_db = try a.dupeZ(u8, try c.join(a, &.{ root, "approve.db" }));
+    {
+        const db = try openRwTestDb(approve_db);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER);");
+        try execTestSql(db, "INSERT INTO steps VALUES (1,9),(2,3),(3,3),(4,3),(5,3),(6,3),(7,3),(8,3),(9,3),(10,3);");
+    }
+    try std.testing.expectEqualStrings("waiting_approval", probeRunState(a, approve_db, now, stop_meta, null, now, true));
+
+    // status == 1 returns running; status == 3 with recent Stop returns idle.
+    const run_db = try a.dupeZ(u8, try c.join(a, &.{ root, "run.db" }));
+    {
+        const db = try openRwTestDb(run_db);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER); INSERT INTO steps VALUES (1,1);");
+    }
+    try std.testing.expectEqualStrings("running", probeRunState(a, run_db, now, .null, null, now, true));
+
+    const idle_db = try a.dupeZ(u8, try c.join(a, &.{ root, "idle.db" }));
+    {
+        const db = try openRwTestDb(idle_db);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER); INSERT INTO steps VALUES (1,3);");
+    }
+    try std.testing.expectEqualStrings("idle", probeRunState(a, idle_db, now, stop_meta, null, now, true));
+
+    // open_db == false reflects sum_active.
+    const active_sum: SummaryMeta = .{ .status = "CASCADE_RUN_STATUS_RUNNING" };
+    const idle_sum: SummaryMeta = .{ .status = "CASCADE_RUN_STATUS_IDLE" };
+    try std.testing.expectEqualStrings("running", probeRunState(a, idle_db, now, .null, active_sum, now, false));
+    try std.testing.expectEqualStrings("idle", probeRunState(a, run_db, now, .null, idle_sum, now, false));
 }

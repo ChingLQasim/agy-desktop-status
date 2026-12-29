@@ -42,6 +42,7 @@
 
 - **实时与平均速度**：生成中实时估算 `tok/s` 与已输出字数；结束后展示精确输出速度、低速黄标提醒及最近 12 次交互式柱状趋势图。
 - **上下文趋势与压缩事件**：绘制最近最多 120 次已完成请求的上下文曲线，虚线标注 `status=DONE` 的 `CHECKPOINT` 压缩记录。
+- **上下文容量与来源口径**：`contextUsed` 优先取同轮实测用量（`contextSource` 顺序：`steps` → `gen_metadata` → `transcript`），仅当无实测总值且模型对齐时回退宿主 `estimatedTokensUsed`（`host_estimated`）；`contextTotal` 优先取同模型宿主 `maxContextTokens`（`contextCapacitySource=host_metadata`），缺失或跨模型切换不对齐时回退名称启发式（`model_heuristic`：`gemini`/`hydrogen`/`argon`/`neon`/`carbon`/`helium`/`flash` 默认 `1048576`，`claude`/`sonnet`/`opus`/`haiku` 默认 `200000` / 含 `1m` 为 `1000000`）。
 - **用量与模型统计**：统计已完成 `PLANNER_RESPONSE` / `CHECKPOINT` 的缓存读取、新增输入、模型输出与加权缓存命中率，并按模型合并思考档位维度展示。
 - **额度重置时间**：只读解析本地 `~/.gemini/agy-statusline/quota.json`（可用 `AGY_STATUSLINE_QUOTA_FILE` 覆盖），直接换算为本地时间点；文件缺失时明确提示。
 - **四态会话指示与数据源可见性**：区分 `就绪 / 执行中 / 等待 / 异常`（含 `等待确认`、`首字等待`、`切换模型`、`输出停滞`、`已取消`），`sources` 块明确报告 `db` / `transcript` / `hooks` / `quota` 读取状态，避免“无数据”冒充“零值”。
@@ -138,8 +139,10 @@ macOS 上常见的面板白屏原因：
 # 前端 TypeScript 类型检查
 cd ui && npx tsc --noEmit && cd ..
 
-# Zig 单元测试（分块滚动窗口与缓存淘汰）
-zig test native/telemetry.zig -target aarch64-macos.13.0 -lc
+# Zig 单元测试（后台 HTTP/锁/鉴权、状态机、分块滚动窗口与增量缓存）
+zig test backend.zig -target aarch64-macos.13.0 -lc -L/opt/homebrew/opt/sqlite/lib -lsqlite3
+zig test native/session.zig -target aarch64-macos.13.0 -lc
+zig test native/telemetry.zig -target aarch64-macos.13.0 -lc -L/opt/homebrew/opt/sqlite/lib -lsqlite3
 
 # macOS 刘海回归测试（含审批排序、汇总 Peek、args 解析与实时/历史速度区分）
 ./macos-notch/test.sh

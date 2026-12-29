@@ -277,7 +277,7 @@ function Copy-DirectoryMerge([string]$SourceDir, [string]$DestDir, [string[]]$Ex
 function Copy-PluginTree([string]$SourceDir, [string]$DestDir) {
     New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
     Get-ChildItem -Path $SourceDir -Force | Where-Object {
-        $_.Name -notin @("node_modules", "__pycache__", "tests", ".DS_Store", "macos-notch", "VERSION", ".zig-cache") -and
+        $_.Name -notin @("node_modules", ".DS_Store", "macos-notch", "VERSION", ".zig-cache") -and
         $_.Name -notlike "*.obj" -and $_.Name -notlike "*.pdb" -and $_.Name -notlike "*.old.*"
     } | ForEach-Object {
         $Dest = Join-Path $DestDir $_.Name

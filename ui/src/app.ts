@@ -164,6 +164,8 @@ interface StatusSnapshot {
   contextUsed?: number | null;
   contextTotal?: number | null;
   contextPct?: number | null;
+  contextSource?: string;
+  contextCapacitySource?: string;
   cacheHitPct?: number | null;
   cacheReadTokens?: number | null;
   cacheWriteTokens?: number | null;
@@ -1121,9 +1123,25 @@ function renderSnapshot(snap: StatusSnapshot): void {
       ? `${ctxUsedStr}/${ctxTotalStr}`
       : '--';
   const ctxPct = snap.contextPct ?? 0;
+  const ctxSourceLabels: Record<string, string> = {
+    steps: 'steps 用量',
+    gen_metadata: 'gen_metadata 用量',
+    transcript: '日志用量',
+    host_estimated: '宿主估算值',
+  };
+  const capSourceLabels: Record<string, string> = {
+    host_metadata: '宿主元数据',
+    model_heuristic: '模型名启发式',
+  };
+  const ctxSrcText = snap.contextSource && ctxSourceLabels[snap.contextSource];
+  const capSrcText = snap.contextCapacitySource && capSourceLabels[snap.contextCapacitySource];
+  const ctxSourceLine =
+    ctxSrcText || capSrcText
+      ? `\n来源: 用量 ${ctxSrcText || snap.contextSource || '--'} · 容量 ${capSrcText || snap.contextCapacitySource || '--'}`
+      : '';
   const ctxCardTip = `已用上下文: ${formatExactTokens(snap.contextUsed)} / 容量: ${formatExactTokens(
     snap.contextTotal,
-  )} (${ctxPct.toFixed(2)}%)${liveActive ? '\n生成中：上下文占用是 prompt 侧实测值，每步完成后刷新' : ''}`;
+  )} (${ctxPct.toFixed(2)}%)${ctxSourceLine}${liveActive ? '\n生成中：上下文占用是 prompt 侧实测值，每步完成后刷新' : ''}`;
 
   const cacheHitMain =
     snap.cacheHitPct !== null && snap.cacheHitPct !== undefined
