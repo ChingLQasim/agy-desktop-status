@@ -325,7 +325,8 @@ const AcceptAction = union(enum) {
 };
 fn acceptBackoff(err: anyerror, consecutive_failures: u32) AcceptAction {
     return switch (err) {
-        error.ConnectionAborted, error.ConnectionResetByPeer, error.WouldBlock => .{ .retry = .{ .sleep_ns = 0, .count_failure = false } },
+        error.ConnectionAborted, error.ConnectionResetByPeer => .{ .retry = .{ .sleep_ns = 1 * std.time.ns_per_ms, .count_failure = false } },
+        error.WouldBlock => .{ .retry = .{ .sleep_ns = 5 * std.time.ns_per_ms, .count_failure = false } },
         error.SocketNotListening, error.OperationNotSupported => .fatal,
         else => blk: {
             if (consecutive_failures >= 12) break :blk .fatal;
@@ -357,7 +358,10 @@ fn serve(a: A, cfg: telemetry.Config, port_arg: ?u16) !void {
     while (true) {
         const conn = server.accept() catch |err| {
             switch (acceptBackoff(err, accept_failures)) {
-                .fatal => return err,
+                .fatal => {
+                    std.debug.print("AGY Status accept fatal error: {s}\n", .{@errorName(err)});
+                    return err;
+                },
                 .retry => |r| {
                     if (r.count_failure) accept_failures +|= 1;
                     if (r.sleep_ns > 0) std.Thread.sleep(r.sleep_ns);
@@ -436,6 +440,19 @@ fn isNotchLockHeld(lock_path: []const u8) bool {
         return true;
     }
 }
+fn waitForNotchLockOrExit(lock_path: []const u8, child_pid: std.posix.pid_t, max_attempts: usize, step_ns: u64) bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    var attempt: usize = 0;
+    while (attempt < max_attempts) : (attempt += 1) {
+        if (isNotchLockHeld(lock_path)) return true;
+        // Reap early failures (e.g. Gatekeeper kill / immediate exit) so we
+        // neither stall for the full wait window nor leave a zombie process.
+        const exited = std.posix.waitpid(child_pid, std.posix.W.NOHANG);
+        if (exited.pid == child_pid) return false;
+        std.Thread.sleep(step_ns);
+    }
+    return isNotchLockHeld(lock_path);
+}
 fn ensureMacOsNotchRunning(a: A, cfg: telemetry.Config, cli: bool) void {
     if (comptime builtin.os.tag != .macos) return;
     if (c.env(a, "AGY_NO_NOTCH") != null) return;
@@ -468,13 +485,9 @@ fn ensureMacOsNotchRunning(a: A, cfg: telemetry.Config, cli: bool) void {
     child.stderr_behavior = .Ignore;
     child.spawn() catch return;
 
-    // Hold spawn.lock briefly until agy-notch acquires agy-notch.lock (or 150ms passes),
+    // Hold spawn.lock briefly until agy-notch acquires agy-notch.lock (or exits / 150ms passes),
     // closing the check-then-act window between concurrent hook callers.
-    var attempt: usize = 0;
-    while (attempt < 10) : (attempt += 1) {
-        if (isNotchLockHeld(lock_path)) break;
-        std.Thread.sleep(15 * std.time.ns_per_ms);
-    }
+    _ = waitForNotchLockOrExit(lock_path, child.id, 10, 15 * std.time.ns_per_ms);
 }
 
 pub fn main() !void {
@@ -578,17 +591,17 @@ pub fn main() !void {
 test "acceptBackoff handles transient, resource, and fatal errors" {
     const transient = acceptBackoff(error.ConnectionAborted, 3);
     try std.testing.expect(transient == .retry);
-    try std.testing.expectEqual(@as(u64, 0), transient.retry.sleep_ns);
+    try std.testing.expectEqual(@as(u64, 1 * std.time.ns_per_ms), transient.retry.sleep_ns);
     try std.testing.expect(!transient.retry.count_failure);
 
     const reset_err = acceptBackoff(error.ConnectionResetByPeer, 2);
     try std.testing.expect(reset_err == .retry);
-    try std.testing.expectEqual(@as(u64, 0), reset_err.retry.sleep_ns);
+    try std.testing.expectEqual(@as(u64, 1 * std.time.ns_per_ms), reset_err.retry.sleep_ns);
     try std.testing.expect(!reset_err.retry.count_failure);
 
     const would_block = acceptBackoff(error.WouldBlock, 1);
     try std.testing.expect(would_block == .retry);
-    try std.testing.expectEqual(@as(u64, 0), would_block.retry.sleep_ns);
+    try std.testing.expectEqual(@as(u64, 5 * std.time.ns_per_ms), would_block.retry.sleep_ns);
     try std.testing.expect(!would_block.retry.count_failure);
 
     const q0 = acceptBackoff(error.ProcessFdQuotaExceeded, 0);
@@ -673,4 +686,27 @@ test "notch spawn lock coordinates concurrent callers and detects held instance 
     try std.testing.expect(tryAcquireNotchSpawnLock(bad_spawn) == null);
     const bad_instance = try c.join(a, &.{ instance_lock_path, "nested.lock" });
     try std.testing.expect(isNotchLockHeld(bad_instance));
+}
+
+test "waitForNotchLockOrExit returns early and reaps exited child" {
+    if (comptime builtin.os.tag != .macos) return;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    const lock_path = try c.join(a, &.{ root, "agy-notch.lock" });
+
+    var child = std.process.Child.init(&.{"/usr/bin/false"}, a);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Ignore;
+    child.stderr_behavior = .Ignore;
+    try child.spawn();
+
+    const start_ns = std.time.nanoTimestamp();
+    const locked = waitForNotchLockOrExit(lock_path, child.id, 10, 15 * std.time.ns_per_ms);
+    const elapsed_ms = @divFloor(std.time.nanoTimestamp() - start_ns, std.time.ns_per_ms);
+    try std.testing.expect(!locked);
+    try std.testing.expect(elapsed_ms < 100);
 }

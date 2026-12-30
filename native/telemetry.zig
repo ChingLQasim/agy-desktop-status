@@ -549,6 +549,14 @@ fn classifySqliteErr(db: ?*anyopaque, lock_error: *bool, query_error: *bool) voi
 }
 const max_full_gen_rows: usize = 512;
 const max_summary_gen_rows: usize = 40;
+/// Max step distance behind `newest_idx` for a `status == 9` approval row
+/// to count as live. Covers parallel tool bursts beyond LIMIT 8 while
+/// preventing ancient leftover rows from pinning a session forever and
+/// bounding PK scans if `idx_steps_status` is absent.
+const max_approval_lookback_steps: i64 = 64;
+/// Max wall-clock age of the DB/WAL mtime for an approval row to stay live,
+/// preventing crashed sessions from remaining pinned indefinitely.
+const max_approval_age_sec: f64 = 24.0 * 3600.0;
 
 fn foldGenSpeed(a: A, map: *std.StringArrayHashMap(Speed), rec: Gen) !void {
     if (rec.model.len > 0 and rec.speed != null and (rec.output orelse 0) > 0) {
@@ -564,10 +572,30 @@ fn foldGenSpeed(a: A, map: *std.StringArrayHashMap(Speed), rec: Gen) !void {
     }
 }
 
+const SealedGen = struct {
+    gen: Gen,
+    model_buf: [128]u8 = undefined,
+    model_len: usize = 0,
+
+    fn fromGen(rec: Gen) SealedGen {
+        var copy = rec;
+        var out: SealedGen = .{ .gen = undefined };
+        const len = @min(rec.model.len, out.model_buf.len);
+        if (len > 0) @memcpy(out.model_buf[0..len], rec.model[0..len]);
+        out.model_len = len;
+        copy.model = "";
+        out.gen = copy;
+        return out;
+    }
+    fn modelSlice(self: *const SealedGen) []const u8 {
+        return self.model_buf[0..self.model_len];
+    }
+};
+
 const GenCache = struct {
     arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.c_allocator),
     sealed_speeds: std.StringArrayHashMap(Speed) = std.StringArrayHashMap(Speed).init(std.heap.c_allocator),
-    sealed_history: [11]Gen = undefined,
+    sealed_history: [11]SealedGen = undefined,
     sealed_history_count: usize = 0,
     head: ?Gen = null,
     head_model_buf: [128]u8 = undefined,
@@ -612,6 +640,23 @@ const GenCache = struct {
         self.head = copy;
         self.has_head = true;
     }
+    fn prependSealedHistory(self: *GenCache, rec: Gen) void {
+        const sealed = SealedGen.fromGen(rec);
+        if (self.sealed_history_count < self.sealed_history.len) {
+            std.mem.copyBackwards(SealedGen, self.sealed_history[1 .. self.sealed_history_count + 1], self.sealed_history[0..self.sealed_history_count]);
+            self.sealed_history[0] = sealed;
+            self.sealed_history_count += 1;
+        } else {
+            std.mem.copyBackwards(SealedGen, self.sealed_history[1..self.sealed_history.len], self.sealed_history[0 .. self.sealed_history.len - 1]);
+            self.sealed_history[0] = sealed;
+        }
+    }
+    fn appendSealedHistory(self: *GenCache, rec: Gen) void {
+        if (self.sealed_history_count < self.sealed_history.len) {
+            self.sealed_history[self.sealed_history_count] = SealedGen.fromGen(rec);
+            self.sealed_history_count += 1;
+        }
+    }
     fn materialize(self: *const GenCache, a: A, out: *DbResult) !void {
         out.count = 0;
         out.latest = null;
@@ -630,9 +675,9 @@ const GenCache = struct {
             try foldGenSpeed(a, &out.speeds, copy);
         }
         const take = @min(self.sealed_history_count, out.history.len - out.count);
-        for (self.sealed_history[0..take]) |rec| {
-            var copy = rec;
-            copy.model = try a.dupe(u8, rec.model);
+        for (self.sealed_history[0..take]) |*entry| {
+            var copy = entry.gen;
+            copy.model = try a.dupe(u8, entry.modelSlice());
             out.history[out.count] = copy;
             out.count += 1;
             if (out.latest == null) out.latest = copy;
@@ -785,18 +830,9 @@ fn readDbWithCache(a: A, path: []const u8, summary_only: bool, gen_cache_opt: ?*
                                 // Fold newly sealed rows (previous head + any intermediate rows) oldest-first.
                                 var ti = tail.len;
                                 while (ti > 0) : (ti -= 1) {
-                                    var sealed_rec = tail[ti - 1];
-                                    sealed_rec.model = try gc.arena.allocator().dupe(u8, sealed_rec.model);
+                                    const sealed_rec = tail[ti - 1];
                                     try foldGenSpeed(gc.arena.allocator(), &gc.sealed_speeds, sealed_rec);
-                                    // Prepend into sealed_history[0..11] keeping newest first.
-                                    if (gc.sealed_history_count < gc.sealed_history.len) {
-                                        std.mem.copyBackwards(Gen, gc.sealed_history[1 .. gc.sealed_history_count + 1], gc.sealed_history[0..gc.sealed_history_count]);
-                                        gc.sealed_history[0] = sealed_rec;
-                                        gc.sealed_history_count += 1;
-                                    } else {
-                                        std.mem.copyBackwards(Gen, gc.sealed_history[1..gc.sealed_history.len], gc.sealed_history[0 .. gc.sealed_history.len - 1]);
-                                        gc.sealed_history[0] = sealed_rec;
-                                    }
+                                    gc.prependSealedHistory(sealed_rec);
                                 }
                                 gc.setHead(new_head);
                                 gc.row_count = row_count;
@@ -827,16 +863,12 @@ fn readDbWithCache(a: A, path: []const u8, summary_only: bool, gen_cache_opt: ?*
                                 };
                                 if (!has_row) break;
                                 gen_rows += 1;
-                                var rec = generation(q.integer(0) orelse continue, q.blob(1), !gc.has_head) orelse continue;
+                                const rec = generation(q.integer(0) orelse continue, q.blob(1), !gc.has_head) orelse continue;
                                 gen_parsed += 1;
                                 if (!gc.has_head) {
                                     gc.setHead(rec);
                                 } else {
-                                    rec.model = try gc.arena.allocator().dupe(u8, rec.model);
-                                    if (gc.sealed_history_count < gc.sealed_history.len) {
-                                        gc.sealed_history[gc.sealed_history_count] = rec;
-                                        gc.sealed_history_count += 1;
-                                    }
+                                    gc.appendSealedHistory(rec);
                                     try foldGenSpeed(gc.arena.allocator(), &gc.sealed_speeds, rec);
                                 }
                             }
@@ -973,14 +1005,14 @@ fn readDbWithCache(a: A, path: []const u8, summary_only: bool, gen_cache_opt: ?*
                     out.newest_status = status;
                     out.newest_type = row_type;
                 }
-                if (status != 1 and status != 2 and status != 8 and status != 9) continue;
+                if (status != session.step_status_running and status != session.step_status_streaming and status != session.step_status_pending and status != session.step_status_waiting_approval) continue;
                 // A finished or parallel running step can sit above a step
                 // blocked on approval (status == 9); keep scanning for 9 and
                 // let it win immediately.
-                if (status == 9) {
+                if (status == session.step_status_waiting_approval) {
                     out.live = true;
                     out.live_idx = row_idx;
-                    out.status = 9;
+                    out.status = session.step_status_waiting_approval;
                     out.live_type = row_type;
                     out.chars = null;
                     out.live_behind = out.newest_idx != null and row_idx != null and out.newest_idx.? > row_idx.?;
@@ -998,8 +1030,9 @@ fn readDbWithCache(a: A, path: []const u8, summary_only: bool, gen_cache_opt: ?*
         } else |_| {
             classifySqliteErr(db, &lock_error, &query_error);
         }
-        if (out.status != 9) {
-            const approve_sql = try c.fmt(a, "SELECT {s},status,{s},{s} FROM steps WHERE status = 9 ORDER BY {s} DESC LIMIT 1", .{ order, payload.?, if (has_type) "step_type" else "NULL", order });
+        if (out.status != session.step_status_waiting_approval and out.newest_idx != null) {
+            const min_idx = std.math.sub(i64, out.newest_idx.?, max_approval_lookback_steps) catch std.math.minInt(i64);
+            const approve_sql = try c.fmt(a, "SELECT {s},status,{s},{s} FROM steps WHERE status = {d} AND {s} >= {d} ORDER BY {s} DESC LIMIT 1", .{ order, payload.?, if (has_type) "step_type" else "NULL", session.step_status_waiting_approval, order, min_idx, order });
             if (Query.init(a, db, approve_sql)) |q| {
                 defer q.deinit();
                 const has_row = q.next() catch blk: {
@@ -1010,7 +1043,7 @@ fn readDbWithCache(a: A, path: []const u8, summary_only: bool, gen_cache_opt: ?*
                     const row_idx = q.integer(0);
                     out.live = true;
                     out.live_idx = row_idx;
-                    out.status = 9;
+                    out.status = session.step_status_waiting_approval;
                     out.live_type = q.integer(3);
                     out.chars = null;
                     out.live_behind = out.newest_idx != null and row_idx != null and out.newest_idx.? > row_idx.?;
@@ -1348,6 +1381,18 @@ pub const Runtime = struct {
         var result = try readDbWithCache(slot.arena.allocator(), path, self.summary_only, &slot.gen_cache, sig.inode);
         const max_mtime_ns = @max(if (sig.exists) sig.mtime else 0, if (wal.exists) wal.mtime else 0);
         result.latest_mtime_sec = if (max_mtime_ns > 0) @as(f64, @floatFromInt(max_mtime_ns)) / 1e9 else null;
+        if (result.live and result.status == session.step_status_waiting_approval) {
+            if (result.latest_mtime_sec) |mtime_sec| {
+                const now_sec: f64 = @floatFromInt(std.time.timestamp());
+                if (now_sec - mtime_sec > max_approval_age_sec) {
+                    result.live = false;
+                    result.status = null;
+                    result.live_idx = null;
+                    result.live_type = null;
+                    result.live_behind = false;
+                }
+            }
+        }
         if (id.len == 36) @memcpy(&slot.id, id);
         slot.db_sig = sig;
         slot.wal_sig = wal;
@@ -1417,30 +1462,47 @@ fn probeRunState(a: A, dbpath: []const u8, db_mtime_sec: ?f64, meta: V, summary:
         return "idle";
     }
     const stopped_clean_candidate = c.eq(last_event, "Stop") and stop_at != null and !sum_active and (db_mtime_sec == null or db_mtime_sec.? <= stop_at.? + 3.0);
+    const termination = c.str(c.get(meta, "terminationReason"));
+    const cancelled_clean_candidate = stopped_clean_candidate and session.isUserCancel(termination);
+    const approval_fresh = db_mtime_sec == null or (now - db_mtime_sec.?) <= max_approval_age_sec;
     if (!c.sig(dbpath).exists) {
         return if (stopped_clean_candidate) "idle" else if (sum_running) "running" else "idle";
     }
     const opened = openReadOnlyDb(a, dbpath) catch return if (stopped_clean_candidate) "idle" else if (sum_running) "running" else "idle";
     const db = opened.db orelse return if (stopped_clean_candidate) "idle" else if (sum_running) "running" else "idle";
     defer _ = sqlite3_close(db);
-    if (Query.init(a, db, "SELECT 1 FROM steps WHERE status = 9 LIMIT 1")) |aq| {
-        defer aq.deinit();
-        if (aq.next() catch false) return "waiting_approval";
-    } else |_| {}
-    if (stopped_clean_candidate) {
-        return "idle";
-    }
-    const q = Query.init(a, db, "SELECT status FROM steps ORDER BY idx DESC LIMIT 8") catch
-        (Query.init(a, db, "SELECT status FROM steps ORDER BY rowid DESC LIMIT 8") catch return if (sum_running) "running" else "idle");
+    var order_col: []const u8 = "idx";
+    const q = Query.init(a, db, "SELECT idx, status FROM steps ORDER BY idx DESC LIMIT 8") catch blk: {
+        order_col = "rowid";
+        break :blk Query.init(a, db, "SELECT rowid, status FROM steps ORDER BY rowid DESC LIMIT 8") catch return if (stopped_clean_candidate) "idle" else if (sum_running) "running" else "idle";
+    };
     defer q.deinit();
+    var newest_idx: ?i64 = null;
+    var saw_approval = false;
     var saw_running = false;
     while (true) {
         const has_row = q.next() catch break;
         if (!has_row) break;
-        const st = q.integer(0) orelse 0;
-        if (st == 9) return "waiting_approval";
-        if (st == 1 or st == 2 or st == 8) saw_running = true;
+        const row_idx = q.integer(0);
+        const st = q.integer(1) orelse 0;
+        if (newest_idx == null) newest_idx = row_idx;
+        if (st == session.step_status_waiting_approval) {
+            saw_approval = true;
+            break;
+        }
+        if (st == session.step_status_running or st == session.step_status_streaming or st == session.step_status_pending) saw_running = true;
     }
+    if (!saw_approval and newest_idx != null and approval_fresh and !cancelled_clean_candidate) {
+        const min_idx = std.math.sub(i64, newest_idx.?, max_approval_lookback_steps) catch std.math.minInt(i64);
+        if (c.fmt(a, "SELECT 1 FROM steps WHERE status = {d} AND {s} >= {d} ORDER BY {s} DESC LIMIT 1", .{ session.step_status_waiting_approval, order_col, min_idx, order_col })) |approve_sql| {
+            if (Query.init(a, db, approve_sql)) |aq| {
+                defer aq.deinit();
+                if (aq.next() catch false) saw_approval = true;
+            } else |_| {}
+        } else |_| {}
+    }
+    if (saw_approval and approval_fresh and !cancelled_clean_candidate) return "waiting_approval";
+    if (stopped_clean_candidate) return "idle";
     if (saw_running or sum_running) return "running";
     return "idle";
 }
@@ -2121,6 +2183,8 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
     try c.put(a, &out, "contextPct", c.rounded(if (context != null and capacity != null) @min(100, 100 * @as(f64, @floatFromInt(context.?)) / @as(f64, @floatFromInt(capacity.?))) else null, 10));
     try c.put(a, &out, "contextSource", c.s(context_source));
     try c.put(a, &out, "contextCapacitySource", c.s(capacity_source));
+    // DB/WAL version timestamp checked by agy-notch (StatusModel.swift) before
+    // writing idleSummaryCache to avoid pinning post-probe data onto a stale key.
     try c.put(a, &out, "dbUpdatedAt", try timeValue(a, db.latest_mtime_sec));
     try c.put(a, &out, "cacheHitPct", c.rounded(hit, 10));
     try c.put(a, &out, "cacheReadTokens", c.opt(cached));
@@ -2189,16 +2253,21 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
     const hook_age_sec: ?f64 = if (hook_at) |at| now - at else null;
     const stopped_recently = c.eq(hook_event, "Stop") and hook_age_sec != null and hook_age_sec.? >= -5 and hook_age_sec.? <= settings.limits.stop_ttl_sec;
     const is_stop = hook_at != null and c.eq(hook_event, "Stop");
+    const termination = c.str(c.get(meta, "terminationReason"));
     // Tool steps blocked on user approval (status == 9) do not stream
     // characters and can sit behind a parallel finished tool step or a stale
-    // Stop event, so exempt them from both the Stop and residue checks.
-    const is_waiting_approval = db.live and db.status == 9;
+    // non-cancel Stop event; exempt them from ordinary Stop/residue checks,
+    // while still honoring a USER_CANCELED Stop that covers the current DB.
+    const is_waiting_approval = db.live and db.status == session.step_status_waiting_approval;
+    const is_cancel_stop = is_stop and session.isUserCancel(termination);
+    const cancel_covers_db = is_cancel_stop and (db.latest_mtime_sec == null or db.latest_mtime_sec.? <= hook_at.? + 3.0);
+    const allow_stop_guard = !is_waiting_approval or cancel_covers_db;
     // What expires after `stop_ttl_sec` is the chip, not the verdict: if the
     // database and its active row did not change since the Stop, the row is
     // still finished and must not come back as a live stream.
     const last_user = if (has_log) tracker.user else null;
-    const stop_scope = if (is_stop and !is_waiting_approval) runtime.stopScope(id, &db, hook_at, last_user, now) else StopScope{};
-    const stop_suppressed = is_stop and !is_waiting_approval and stop_scope.covers_live;
+    const stop_scope = if (is_stop and allow_stop_guard) runtime.stopScope(id, &db, hook_at, last_user, now) else StopScope{};
+    const stop_suppressed = is_stop and allow_stop_guard and stop_scope.covers_live;
     // Sample growth for every live row, including a stopped or behind row: both
     // the residue guard and the post-Stop growth escape need to know whether the
     // text moved, and not sampling here would deadlock that decision.
@@ -2217,7 +2286,7 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
         .hook_event = hook_event,
         .hook_age_sec = hook_age_sec,
         .hook_connected = active.len > 0,
-        .stop_current = !stopped_recently or (!is_waiting_approval and stop_scope.current),
+        .stop_current = !stopped_recently or (allow_stop_guard and stop_scope.current),
         .live = effective_db_live,
         .live_chars = db.chars,
         .live_status = db.status,
@@ -2227,7 +2296,7 @@ pub fn snapshot(a: A, runtime: *Runtime, cfg: Config, requested: []const u8) !V 
         // what makes "switch → cache recompute" explainable.
         .model = if (hook_model.len > 0) hook_model else model,
         .prev_model = if (db.latest) |rec| rec.model else "",
-        .termination = c.str(c.get(meta, "terminationReason")),
+        .termination = termination,
         .stop_error = c.str(c.get(meta, "stopError")),
         .newest_step_type = db.newest_type,
         .newest_step_status = db.newest_status,
@@ -2895,4 +2964,200 @@ test "probeRunState standalone cases for waiting_approval, running, idle, and op
     const idle_sum: SummaryMeta = .{ .status = "CASCADE_RUN_STATUS_IDLE" };
     try std.testing.expectEqualStrings("running", probeRunState(a, idle_db, now, .null, active_sum, now, false));
     try std.testing.expectEqualStrings("idle", probeRunState(a, run_db, now, .null, idle_sum, now, false));
+}
+
+test "readDb and probeRunState ignore ancient status 9 beyond lookback window and keep db cache warm" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    const now: f64 = @floatFromInt(std.time.timestamp());
+    const db_id = "33333333-3333-3333-3333-333333333333";
+    const db_path = try a.dupeZ(u8, try c.join(a, &.{ root, "ancient-s9.db" }));
+    {
+        const db = try openRwTestDb(db_path);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB);");
+        try execTestSql(db, "BEGIN;");
+        try execTestSql(db, "INSERT INTO steps VALUES (10, 9, 21, X'01');");
+        var idx: i64 = 11;
+        while (idx <= 100) : (idx += 1) {
+            const sql = try std.fmt.allocPrintZ(a, "INSERT INTO steps VALUES ({d}, 3, 21, X'01');", .{idx});
+            try execTestSql(db, sql);
+        }
+        try execTestSql(db, "COMMIT;");
+    }
+
+    const r = try readDb(a, db_path, false);
+    try std.testing.expect(!r.live);
+    try std.testing.expectEqual(@as(?i64, null), r.status);
+    try std.testing.expectEqualStrings("idle", probeRunState(a, db_path, now, .null, null, now, true));
+
+    var runtime: Runtime = .{};
+    defer runtime.deinit();
+    _ = try runtime.database(db_id, db_path, a);
+    try std.testing.expect(!runtime.db_cache[0].db.?.live);
+}
+
+test "snapshot and probeRunState suppress waiting_approval on USER_CANCELED unless db updated later" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    const conv_dir = try c.join(a, &.{ root, "conversations" });
+    const data_dir = try c.join(a, &.{ root, "plugin_data", "agy-desktop-status" });
+    try std.fs.cwd().makePath(conv_dir);
+    const now_sec = std.time.timestamp();
+    const now_f: f64 = @floatFromInt(now_sec);
+    const now_iso = try c.iso(a, now_sec);
+    const old_iso = try c.iso(a, now_sec - 60);
+
+    const cfg: Config = .{
+        .root = root,
+        .data = data_dir,
+        .quota = try c.join(a, &.{ data_dir, "quota.json" }),
+        .settings = try c.join(a, &.{ data_dir, "settings.json" }),
+    };
+
+    const cid = "44444444-4444-4444-4444-444444444444";
+    const db_path = try a.dupeZ(u8, try c.join(a, &.{ conv_dir, "44444444-4444-4444-4444-444444444444.db" }));
+    {
+        const db = try openRwTestDb(db_path);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB);");
+        try execTestSql(db, "INSERT INTO steps VALUES (50, 9, 21, X'01');");
+    }
+
+    var runtime: Runtime = .{};
+    defer runtime.deinit();
+
+    // Case A: fresh USER_CANCELED Stop covers the DB -> idle/user_cancelled.
+    try writeTestHooksJson(a, data_dir, cid, "USER_CANCELED", "", now_iso);
+    const snap_a = try snapshot(a, &runtime, cfg, cid);
+    try std.testing.expectEqualStrings("idle", c.str(c.get(c.get(snap_a, "session"), "state")));
+    try std.testing.expectEqualStrings("user_cancelled", c.str(c.get(c.get(snap_a, "session"), "code")));
+    var cancel_meta = c.object(a);
+    try c.put(a, &cancel_meta, "lastEvent", c.s("Stop"));
+    try c.put(a, &cancel_meta, "updatedAt", c.s(now_iso));
+    try c.put(a, &cancel_meta, "terminationReason", c.s("USER_CANCELED"));
+    try std.testing.expectEqualStrings("idle", probeRunState(a, db_path, now_f, cancel_meta, null, now_f, true));
+
+    // Case B: DB updated after old USER_CANCELED Stop -> waiting_approval.
+    try writeTestHooksJson(a, data_dir, cid, "USER_CANCELED", "", old_iso);
+    const snap_b = try snapshot(a, &runtime, cfg, cid);
+    try std.testing.expectEqualStrings("waiting_approval", c.str(c.get(c.get(snap_b, "session"), "code")));
+    var old_cancel_meta = c.object(a);
+    try c.put(a, &old_cancel_meta, "lastEvent", c.s("Stop"));
+    try c.put(a, &old_cancel_meta, "updatedAt", c.s(old_iso));
+    try c.put(a, &old_cancel_meta, "terminationReason", c.s("USER_CANCELED"));
+    try std.testing.expectEqualStrings("waiting_approval", probeRunState(a, db_path, now_f, old_cancel_meta, null, now_f, true));
+}
+
+test "snapshot expires stale waiting_approval older than 24h and caches db" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    const conv_dir = try c.join(a, &.{ root, "conversations" });
+    const data_dir = try c.join(a, &.{ root, "plugin_data", "agy-desktop-status" });
+    try std.fs.cwd().makePath(conv_dir);
+    const now_sec = std.time.timestamp();
+    const now_f: f64 = @floatFromInt(now_sec);
+    const old_sec = now_sec - 25 * 3600;
+    const old_f: f64 = @floatFromInt(old_sec);
+    const old_ns: i128 = @as(i128, old_sec) * std.time.ns_per_s;
+
+    const cid = "55555555-5555-5555-5555-555555555555";
+    const db_path = try a.dupeZ(u8, try c.join(a, &.{ conv_dir, "55555555-5555-5555-5555-555555555555.db" }));
+    {
+        const db = try openRwTestDb(db_path);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB);");
+        try execTestSql(db, "INSERT INTO steps VALUES (50, 9, 21, X'01');");
+    }
+    {
+        const file = try std.fs.cwd().openFile(db_path, .{ .mode = .read_write });
+        defer file.close();
+        try file.updateTimes(old_ns, old_ns);
+    }
+
+    const cfg: Config = .{
+        .root = root,
+        .data = data_dir,
+        .quota = try c.join(a, &.{ data_dir, "quota.json" }),
+        .settings = try c.join(a, &.{ data_dir, "settings.json" }),
+    };
+    var runtime: Runtime = .{};
+    defer runtime.deinit();
+    const snap = try snapshot(a, &runtime, cfg, cid);
+    try std.testing.expectEqualStrings("idle", c.str(c.get(c.get(snap, "session"), "state")));
+    try std.testing.expect(!runtime.db_cache[0].db.?.live);
+    try std.testing.expectEqualStrings(
+        "running",
+        probeRunState(a, db_path, old_f, .null, .{ .status = "CASCADE_RUN_STATUS_RUNNING" }, now_f, true),
+    );
+}
+
+test "GenCache Case 3 incremental appends do not grow gc.arena" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    const db_id = "66666666-6666-6666-6666-666666666666";
+    const db_path = try a.dupeZ(u8, try c.join(a, &.{ root, "gen-arena.db" }));
+    const long_model = "gemini-4-neon-" ++ "x" ** 80;
+    const row_blob = try buildTestGenBlob(a, long_model, 100, 100, 100, 2, 512000, 20000);
+    const row_hex = try std.fmt.allocPrint(a, "{s}", .{std.fmt.fmtSliceHexUpper(row_blob)});
+
+    {
+        const db = try openRwTestDb(db_path);
+        defer _ = sqlite3_close(db);
+        try execTestSql(db, "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_type INTEGER, step_payload BLOB);");
+        try execTestSql(db, "BEGIN;");
+        var idx: i64 = 1;
+        while (idx <= 5) : (idx += 1) {
+            const sql = try std.fmt.allocPrintZ(a, "INSERT INTO gen_metadata VALUES ({d}, X'{s}');", .{ idx, row_hex });
+            try execTestSql(db, sql);
+        }
+        try execTestSql(db, "INSERT INTO steps VALUES (1, 1, 21, X'01');");
+        try execTestSql(db, "COMMIT;");
+    }
+
+    var runtime: Runtime = .{ .summary_only = false };
+    defer runtime.deinit();
+    _ = try runtime.database(db_id, db_path, a);
+    const slot = &runtime.db_cache[0];
+
+    // Warmup Case 3 so the model key is already interned in sealed_speeds.
+    {
+        const db = try openRwTestDb(db_path);
+        defer _ = sqlite3_close(db);
+        try execBlobSql(a, db, "INSERT INTO gen_metadata VALUES ({d}, X'{s}');", row_blob, 6);
+    }
+    _ = try runtime.database(db_id, db_path, a);
+    const cap_after_warmup = slot.gen_cache.arena.queryCapacity();
+
+    var last_res: DbResult = undefined;
+    var idx: i64 = 7;
+    while (idx <= 156) : (idx += 1) {
+        {
+            const db = try openRwTestDb(db_path);
+            defer _ = sqlite3_close(db);
+            try execBlobSql(a, db, "INSERT INTO gen_metadata VALUES ({d}, X'{s}');", row_blob, idx);
+        }
+        last_res = try runtime.database(db_id, db_path, a);
+    }
+
+    try std.testing.expectEqual(cap_after_warmup, slot.gen_cache.arena.queryCapacity());
+    try std.testing.expectEqual(@as(usize, 12), last_res.count);
+    try std.testing.expectEqual(@as(i64, 156), last_res.speeds.get(c.modelKey(long_model)).?.samples);
+    try std.testing.expectEqualStrings(long_model, last_res.history[11].model);
 }

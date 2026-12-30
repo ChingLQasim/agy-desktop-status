@@ -648,7 +648,7 @@ MainActor.assumeIsolated {
     """.write(to: histBudgetScript, atomically: true, encoding: .utf8)
     try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: histBudgetScript.path)
     let histBudgetClient = BackendLinesClient(backendPath: histBudgetScript.path, dataDir: tmp.path)
-    _ = NotchStore.fetchSnapshot(
+    let hbudSnap = NotchStore.fetchSnapshot(
         client: histBudgetClient,
         backendPath: histBudgetScript.path,
         previouslyActiveIds: [],
@@ -656,6 +656,22 @@ MainActor.assumeIsolated {
     )!
     let hbudReqs = try! String(contentsOf: histBudgetLog, encoding: .utf8).split(separator: "\n")
     assert(hbudReqs.count == 3)
+    assert(!hbudSnap.activeCountTruncated)
+    let hbud0 = hbudSnap.recentTasks.first { $0.id == "hbud-0" }!
+    let hbud1 = hbudSnap.recentTasks.first { $0.id == "hbud-1" }!
+    let hbud2 = hbudSnap.recentTasks.first { $0.id == "hbud-2" }!
+    assert(hbud0.stateLabel == "就绪" && hbud0.code == "idle")
+    assert(hbud1.stateLabel == "就绪" && hbud1.code == "idle")
+    assert(hbud2.stateLabel == "状态未知" && hbud2.code == "unknown")
+
+    let hbudSnap2 = NotchStore.fetchSnapshot(
+        client: histBudgetClient,
+        backendPath: histBudgetScript.path,
+        previouslyActiveIds: [],
+        maxHistoricalProbes: 2
+    )!
+    let hbud2Second = hbudSnap2.recentTasks.first { $0.id == "hbud-2" }!
+    assert(hbud2Second.stateLabel == "就绪" && hbud2Second.code == "idle")
     histBudgetClient.close()
     NotchStore.clearIdleSummaryCache()
 

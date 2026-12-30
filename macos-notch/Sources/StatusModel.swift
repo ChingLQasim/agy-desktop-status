@@ -1697,6 +1697,11 @@ final class NotchStore: ObservableObject {
                             label = "状态未知"
                             code = "unknown"
                         }
+                    } else {
+                        // Historical probe budget or shared deadline exhausted: mark unknown rather
+                        // than misreporting as completed, without setting activeCountTruncated.
+                        label = "状态未知"
+                        code = "unknown"
                     }
                 }
 

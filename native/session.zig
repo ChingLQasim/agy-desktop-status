@@ -11,6 +11,16 @@ const V = c.V;
 /// process is actually doing right now.
 pub const State = enum { idle, running, waiting, failed };
 
+/// Antigravity local SQLite `steps.status` / `steps.step_type` codes
+/// (internal host protocol, non-public API).
+pub const step_status_running: i64 = 1;
+pub const step_status_streaming: i64 = 2;
+pub const step_status_error: i64 = 4;
+pub const step_status_failed: i64 = 7;
+pub const step_status_pending: i64 = 8;
+pub const step_status_waiting_approval: i64 = 9;
+pub const step_type_error: i64 = 17;
+
 pub const Code = enum {
     idle,
     hook_missing,
@@ -139,20 +149,20 @@ pub fn evaluate(input: Input, limits: Limits) Outcome {
     // Allow tiny negative clock skew / sub-millisecond write races without
     // treating corrupted far-future timestamps as "just happened".
     const age = if (input.hook_age_sec) |value| (if (std.math.isFinite(value) and value >= -5) @max(0, value) else null) else null;
-    if (input.live and input.live_status == 9) {
+    const recent_stop = input.stop_current and c.eq(input.hook_event, "Stop") and age != null and age.? <= limits.stop_ttl_sec;
+    if (recent_stop and input.termination.len > 0 and isUserCancel(input.termination)) {
+        return .{ .state = .idle, .code = .user_cancelled, .wait_sec = age };
+    }
+    if (input.live and input.live_status == step_status_waiting_approval) {
         return .{ .state = .waiting, .code = .waiting_approval, .wait_sec = age };
     }
-    const recent_stop = input.stop_current and c.eq(input.hook_event, "Stop") and age != null and age.? <= limits.stop_ttl_sec;
     if (recent_stop) {
-        if (input.termination.len > 0 and isUserCancel(input.termination)) {
-            return .{ .state = .idle, .code = .user_cancelled, .wait_sec = age };
-        }
         if (std.mem.trim(u8, input.stop_error, " \t\r\n").len > 0) {
             return .{ .state = .failed, .code = .terminated_error, .wait_sec = age };
         }
         if (input.termination.len > 0) {
             if (isNormalTermination(input.termination)) return .{ .state = .idle, .code = .idle };
-            const latest_step_errored = (input.newest_step_type == 17) or (input.newest_step_status == 4) or (input.newest_step_status == 7);
+            const latest_step_errored = (input.newest_step_type == step_type_error) or (input.newest_step_status == step_status_error) or (input.newest_step_status == step_status_failed);
             if (!latest_step_errored and isBenignHookTermination(input.termination)) {
                 return .{ .state = .idle, .code = .idle };
             }
@@ -407,4 +417,19 @@ test "waiting_approval overrides recent_stop" {
     }, .{});
     try std.testing.expectEqual(State.waiting, out.state);
     try std.testing.expectEqual(Code.waiting_approval, out.code);
+}
+
+test "user_canceled recent_stop suppresses waiting_approval" {
+    const out = evaluate(.{
+        .now = 100,
+        .hook_event = "Stop",
+        .hook_age_sec = 3,
+        .hook_connected = true,
+        .stop_current = true,
+        .live = true,
+        .live_status = 9,
+        .termination = "USER_CANCELED",
+    }, .{});
+    try std.testing.expectEqual(State.idle, out.state);
+    try std.testing.expectEqual(Code.user_cancelled, out.code);
 }

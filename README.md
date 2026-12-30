@@ -19,7 +19,7 @@
 
 ### 1. 人工审批阻塞提醒（本分叉增强）
 
-- **精准识别**：读取单会话 SQLite `steps` 表中 `status == 9` 的待批操作（即使并行工具调用中有其他步骤已完成，仍不会被 `stale_behind` 过滤；仍受 `Stop` 事件抑制保护）。
+- **精准识别**：读取单会话 SQLite `steps` 表中 `status == 9` 的待批操作（回溯窗口为最近 64 步，有效时效 24 小时；并行工具调用中有其他步骤已完成或遇到普通 `Stop` 事件时仍不会被遮挡，但仍受覆盖当前 DB 的 `USER_CANCELED` 取消事件与 24 小时时效保护）。
 - **macOS 刘海多任务防冲突**：
   - 活跃任务按「等待确认 > 其他等待 > 运行中」置顶排序后再截取前 4 位，避免运行中任务挤掉待批会话。
   - 多个会话同时进入审批时汇总弹出 `N 个任务等待确认`；折叠态右翼优先黄色显示 `等待确认` / `N 待确认`，展开列表对应行右侧显示 `待确认` 胶囊。
@@ -45,7 +45,7 @@
 - **上下文容量与来源口径**：`contextUsed` 优先取同轮实测用量（`contextSource` 顺序：`steps` → `gen_metadata` → `transcript`），仅当无实测总值且模型对齐时回退宿主 `estimatedTokensUsed`（`host_estimated`）；`contextTotal` 优先取同模型宿主 `maxContextTokens`（`contextCapacitySource=host_metadata`），缺失或跨模型切换不对齐时回退名称启发式（`model_heuristic`：`gemini`/`hydrogen`/`argon`/`neon`/`carbon`/`helium`/`flash` 默认 `1048576`，`claude`/`sonnet`/`opus`/`haiku` 默认 `200000` / 含 `1m` 为 `1000000`）。
 - **用量与模型统计**：统计已完成 `PLANNER_RESPONSE` / `CHECKPOINT` 的缓存读取、新增输入、模型输出与加权缓存命中率，并按模型合并思考档位维度展示。
 - **额度重置时间**：只读解析本地 `~/.gemini/agy-statusline/quota.json`（可用 `AGY_STATUSLINE_QUOTA_FILE` 覆盖），直接换算为本地时间点；文件缺失时明确提示。
-- **四态会话指示与数据源可见性**：区分 `就绪 / 执行中 / 等待 / 异常`（含 `等待确认`、`首字等待`、`切换模型`、`输出停滞`、`已取消`），`sources` 块明确报告 `db` / `transcript` / `hooks` / `quota` 读取状态，避免“无数据”冒充“零值”。
+- **四态会话指示与数据源可见性**：区分 `就绪 / 执行中 / 等待 / 异常`（含 `等待确认`、`首字等待`、`切换模型`、`输出停滞`、`已取消`），`sources` 块明确报告 `db` / `transcript` / `hooks` / `quota` 读取状态，避免“无数据”冒充“零值”；快照另输出 `dbUpdatedAt`（DB/WAL 版本时间戳），供 `agy-notch` 在写入空闲摘要缓存前校验是否发生并发更新。
 
 ---
 
