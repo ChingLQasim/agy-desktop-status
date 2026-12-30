@@ -3,7 +3,7 @@ set -euo pipefail
 
 PLUGIN_NAME="agy-desktop-status"
 TARGET_DIR="${HOME}/.gemini/config/plugins/${PLUGIN_NAME}"
-REPO_SLUG="${AGY_STATUSLINE_REPO:-2fa0/agy-vitals}"
+REPO_SLUG="${AGY_STATUSLINE_REPO:-ChingLQasim/agy-desktop-status}"
 RELEASE_TAG="${AGY_STATUSLINE_TAG:-latest}"
 
 usage() {
@@ -295,7 +295,7 @@ SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 LOCAL_DIR=""
 if [[ -n "${SCRIPT_SOURCE}" && -f "${SCRIPT_SOURCE}" ]]; then
   CANDIDATE_DIR="$(cd "$(dirname "${SCRIPT_SOURCE}")" && pwd)"
-  if [[ -f "${CANDIDATE_DIR}/plugin.json" && -f "${CANDIDATE_DIR}/backend.zig" ]]; then
+  if [[ -f "${CANDIDATE_DIR}/plugin.json" && ( -f "${CANDIDATE_DIR}/backend.zig" || -f "${CANDIDATE_DIR}/sidecars/status/sidecar.json" ) ]]; then
     LOCAL_DIR="${CANDIDATE_DIR}"
   elif [[ -f "${CANDIDATE_DIR}/desktop-panel/plugin.json" ]]; then
     LOCAL_DIR="${CANDIDATE_DIR}/desktop-panel"

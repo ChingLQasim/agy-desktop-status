@@ -1,0 +1,192 @@
+name: Release macOS ARM64
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.6.2)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-macos:
+    runs-on: macos-15
+    env:
+      ZIG_VERSION: '0.14.1'
+      ZIG_SHA256: '39f3dc5e79c22088ce878edc821dedb4ca5a1cd9f5ef915e9b3cc3053e8faefa'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          EXPECTED_VERSION="${TAG#v}"
+          if [[ -z "${TAG}" || -z "${EXPECTED_VERSION}" ]]; then
+            echo "Invalid tag: '${TAG}'" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${EXPECTED_VERSION}" >> "${GITHUB_OUTPUT}"
+
+          python3 - "${EXPECTED_VERSION}" <<'PY'
+          import json, pathlib, sys
+          expected = sys.argv[1]
+          checks = {
+              "VERSION": pathlib.Path("VERSION").read_text(encoding="utf-8").strip(),
+              "plugin.json": json.loads(pathlib.Path("plugin.json").read_text(encoding="utf-8"))["version"],
+              "manifest.json": json.loads(pathlib.Path("manifest.json").read_text(encoding="utf-8"))["version"],
+              "ui/package.json": json.loads(pathlib.Path("ui/package.json").read_text(encoding="utf-8"))["version"],
+          }
+          mismatches = {k: v for k, v in checks.items() if v != expected}
+          if mismatches:
+              print(f"Version mismatch against tag ({expected}): {mismatches}", file=sys.stderr)
+              sys.exit(1)
+          print(f"All versions match {expected}: {checks}")
+          PY
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install Zig 0.14.1 (aarch64-macos)
+        run: |
+          set -euo pipefail
+          ZIG_TAR="${RUNNER_TEMP}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz"
+          ZIG_DIR="${RUNNER_TEMP}/zig-${ZIG_VERSION}"
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" -o "${ZIG_TAR}"
+          echo "${ZIG_SHA256}  ${ZIG_TAR}" | shasum -a 256 -c -
+          mkdir -p "${ZIG_DIR}"
+          tar -xJ --strip-components=1 -C "${ZIG_DIR}" -f "${ZIG_TAR}"
+          echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
+          "${ZIG_DIR}/zig" version
+
+      - name: Ensure sqlite library for Zig tests
+        run: brew list sqlite >/dev/null 2>&1 || brew install sqlite
+
+      - name: Typecheck and verify UI bundle freshness
+        run: |
+          set -euo pipefail
+          cd ui
+          npm ci
+          npx tsc --noEmit
+          npm run build
+          cd ..
+          git diff --exit-code dist/index.html manifest.json
+
+      - name: Run Zig and macOS notch tests
+        run: |
+          set -euo pipefail
+          SQLITE_LIB="$(brew --prefix sqlite)/lib"
+          zig test native/session.zig -target aarch64-macos.13.0 -lc
+          zig test native/telemetry.zig -target aarch64-macos.13.0 -lc -L"${SQLITE_LIB}" -lsqlite3
+          zig test backend.zig -target aarch64-macos.13.0 -lc -L"${SQLITE_LIB}" -lsqlite3
+          ./macos-notch/test.sh
+
+      - name: Build macOS ARM64 binaries
+        run: |
+          set -euo pipefail
+          ./build.sh
+          EXPECTED_VER="agy-desktop-backend ${{ steps.meta.outputs.version }}"
+          ACTUAL_VER="$(./sidecars/status/agy-desktop-backend --version)"
+          echo "Built version: ${ACTUAL_VER}"
+          if [[ "${ACTUAL_VER}" != "${EXPECTED_VER}" ]]; then
+            echo "Expected '${EXPECTED_VER}', got '${ACTUAL_VER}'" >&2
+            exit 1
+          fi
+          codesign -v sidecars/status/agy-desktop-backend
+          codesign -v sidecars/status/agy-notch
+          otool -L sidecars/status/agy-desktop-backend
+          if otool -L sidecars/status/agy-desktop-backend | grep -q '/opt/homebrew'; then
+            echo "Error: backend unexpectedly links against /opt/homebrew" >&2
+            exit 1
+          fi
+
+      - name: Package plugin archive and checksums
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/release-stage/agy-desktop-status"
+          rm -rf "${RUNNER_TEMP}/release-stage" release-out
+          mkdir -p "${STAGE}/assets" "${STAGE}/dist" "${STAGE}/ui/src" "${STAGE}/sidecars/status" "${STAGE}/bin/macos-arm64" release-out
+
+          cp plugin.json hooks.json VERSION manifest.json LICENSE NOTICE README.md "${STAGE}/"
+          install -m 755 install.sh "${STAGE}/install.sh"
+          cp assets/logo.svg "${STAGE}/assets/logo.svg"
+          cp dist/index.html "${STAGE}/dist/index.html"
+          cp ui/src/preload.js "${STAGE}/ui/src/preload.js"
+          cp sidecars/status/sidecar.json "${STAGE}/sidecars/status/sidecar.json"
+          install -m 755 sidecars/status/agy-notch "${STAGE}/sidecars/status/agy-notch"
+          install -m 755 sidecars/status/agy-desktop-backend "${STAGE}/bin/macos-arm64/agy-desktop-backend"
+
+          COPYFILE_DISABLE=1 tar -czf release-out/agy-desktop-status-plugin.tar.gz -C "${RUNNER_TEMP}/release-stage" agy-desktop-status
+          (cd release-out && shasum -a 256 agy-desktop-status-plugin.tar.gz > SHA256SUMS.txt)
+          cat release-out/SHA256SUMS.txt
+
+      - name: Smoke-test packaged archive install and doctor
+        run: |
+          set -euo pipefail
+          PKG_DIR="${RUNNER_TEMP}/pkg-test"
+          FAKE_HOME="${RUNNER_TEMP}/fake-home"
+          rm -rf "${PKG_DIR}" "${FAKE_HOME}"
+          mkdir -p "${PKG_DIR}" "${FAKE_HOME}"
+          tar -xzf release-out/agy-desktop-status-plugin.tar.gz -C "${PKG_DIR}"
+          HOME="${FAKE_HOME}" "${PKG_DIR}/agy-desktop-status/install.sh" --copy
+          DOCTOR_OUT="$(HOME="${FAKE_HOME}" "${PKG_DIR}/agy-desktop-status/install.sh" --doctor --json)"
+          echo "${DOCTOR_OUT}"
+          printf '%s\n' "${DOCTOR_OUT}" | grep -q '"ok":true'
+          printf '%s\n' "${DOCTOR_OUT}" | grep -q "${{ steps.meta.outputs.version }}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              release-out/agy-desktop-status-plugin.tar.gz \
+              release-out/SHA256SUMS.txt \
+              --repo "${REPO}" \
+              --clobber
+          else
+            AUTO_NOTES="$(gh api "repos/${REPO}/releases/generate-notes" -f tag_name="${TAG}" --jq .body 2>/dev/null || true)"
+            {
+              cat <<EOF
+          ## macOS Apple Silicon (ARM64) 一键安装
+
+          \`\`\`sh
+          AGY_STATUSLINE_TAG=${TAG} curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | bash
+          \`\`\`
+
+          > **说明**：预编译二进制为 ad-hoc 签名（未经过 Apple Notarization），\`install.sh\` 安装时会自动清除 \`com.apple.quarantine\` 属性；安装后请完全退出并重启 Antigravity Desktop。
+
+          EOF
+              if [[ -n "${AUTO_NOTES}" ]]; then
+                printf '%s\n' "${AUTO_NOTES}"
+              fi
+            } > release-out/NOTES.md
+            gh release create "${TAG}" \
+              release-out/agy-desktop-status-plugin.tar.gz \
+              release-out/SHA256SUMS.txt \
+              --repo "${REPO}" \
+              --title "${TAG}" \
+              --notes-file release-out/NOTES.md
+          fi

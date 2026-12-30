@@ -1,5 +1,5 @@
 {
-  "version": "0.6.1",
+  "version": "0.6.2",
   "bundle": {
     "path": "dist/index.html",
     "sha256": "3d169273b4651dedc11d6abdc674a7a220e553de05dcc88ac510dbfc33f9ce4e",

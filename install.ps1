@@ -4,7 +4,7 @@ Install, diagnose, or uninstall the AGY Desktop Status right-pane plugin on Wind
 
 .DESCRIPTION
 Works both locally (from an extracted release ZIP or source checkout) and remotely via:
-  irm https://raw.githubusercontent.com/2fa0/agy-vitals/main/desktop-panel/install.ps1 | iex
+  irm https://raw.githubusercontent.com/ChingLQasim/agy-desktop-status/main/install.ps1 | iex
 #>
 param(
     [switch]$Uninstall,
@@ -46,7 +46,7 @@ $PluginName = "agy-desktop-status"
 $HomeDir = if ($env:USERPROFILE) { $env:USERPROFILE } elseif ($HOME) { $HOME } else { throw "Cannot determine user home directory." }
 $PluginsRoot = Join-Path $HomeDir ".gemini\config\plugins"
 $TargetDir = Join-Path $PluginsRoot $PluginName
-$RepoSlug = if ($env:AGY_STATUSLINE_REPO) { $env:AGY_STATUSLINE_REPO } else { "2fa0/agy-vitals" }
+$RepoSlug = if ($env:AGY_STATUSLINE_REPO) { $env:AGY_STATUSLINE_REPO } else { "ChingLQasim/agy-desktop-status" }
 $ReleaseTag = if ($Tag) { $Tag } elseif ($env:AGY_STATUSLINE_TAG) { $env:AGY_STATUSLINE_TAG } else { "latest" }
 
 if ($Json) { $Doctor = $true }
